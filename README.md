@@ -39,9 +39,9 @@ path over plaintext TCP — no TLS, no server flags).
    `addons/extdb3.pbo` unchanged.
 4. Start the server.
 
-### ⚠️ `9:VERSION` returns `"0.1"` — fix your SQF version gate
+### ⚠️ `9:VERSION` returns `"0.5.1"` — fix your SQF version gate
 
-extDB-RS reports version `0.1`. The bundled PBO only
+extDB-RS reports version `0.5.1`. The bundled PBO only
 checks that the reply is non-empty, so the addon loads fine — **but**
 the community init examples (`init_sql_example.sqf` /
 `init_sql_custom_example.sqf`) and frameworks in the Altis Life family
@@ -146,7 +146,7 @@ bool-conversion directionality, positional OUTPUT options…).
 3. `LOCAL_TIME`/`UTC_TIME` offset arrays apply only the selected
    component (original switch fell through cumulatively).
 4. `UPTIME2` works unlocked too.
-5. `9:VERSION` → `"0.1"` (see warning above).
+5. `9:VERSION` → `"0.5.1"` (see warning above).
 6. SQL_CUSTOM text mode: `null` input emits SQL `NULL` (was a bare
    `objNull`); `time` input emits a validated `'YYYY-MM-DD HH:MM:SS'`
    literal (was raw array text); prepared `mysql_escape` is a no-op;
@@ -201,7 +201,8 @@ Head-to-head on a Ryzen 7 9800X3D (8 cores / 16 threads, Windows 11)
 against MariaDB 10.1.29 on localhost (127.0.0.1:3306). Binaries: stock
 `extDB3_x64.dll` reporting version **1.033** (1,575,936 B, plus
 `tbbmalloc_x64.dll`) vs a release `extdb3.dll` of extDB-RS 0.5.0
-(2,612,224 B; wire `9:VERSION` reports `0.1`).
+(2,612,224 B; that build's wire `9:VERSION` reported `0.1` — current
+builds report the crate version, `0.5.1`).
 Identical C harness (`scripts/bench/`, loads each DLL by path and drives
 the real SQF wire protocol from one client thread, fresh process per
 run): sync `0:` `SELECT 1` ×3,000, sync `0:` table query ×10,000

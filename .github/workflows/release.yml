@@ -290,7 +290,7 @@ jobs:
           target_commitish: ${{ github.sha }}
           name: extDB-RS ${{ needs.detect.outputs.version }}
           body: |
-            Pure-Rust drop-in rebuild of extDB3 ${{ needs.detect.outputs.version }}.
+            Pure-Rust drop-in rebuild of extDB3.
 
             Each zip contains a complete `@extDB3/` directory. Pick the variant
             matching your server CPU (`x86-64-v3` is the broadest):
@@ -303,7 +303,7 @@ jobs:
             Windows builds use a static CRT. Linux builds are built on
             Ubuntu 22.04 (glibc 2.35 baseline).
 
-            extDB-RS reports `9:VERSION` as `0.4`; relax the stock
+            extDB-RS reports `9:VERSION` as `${{ needs.detect.outputs.version }}`; relax the stock
             `parseNumber < 1.026` SQF gate when adopting it (see README).
 
             Licence: GPL-3.0-or-later. Every zip contains a `licenses/`

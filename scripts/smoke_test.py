@@ -6,10 +6,36 @@
 
 Usage: python3 scripts/smoke_test.py <path-to-extdb3.dll|.so>
 Expects extdb3-conf.ini next to the library (or one level up).
+The expected `9:VERSION` reply is read from [package].version in
+Cargo.toml, so a version bump there needs no edit here. Set
+EXTDB_EXPECTED_VERSION to override (e.g. when smoke-testing a library
+built from a different checkout).
 """
 import ctypes
 import os
+import re
 import sys
+from pathlib import Path
+
+
+def expected_version() -> bytes:
+    override = os.environ.get("EXTDB_EXPECTED_VERSION")
+    if override:
+        return override.encode()
+    cargo_toml = Path(__file__).resolve().parent.parent / "Cargo.toml"
+    in_package = False
+    for line in cargo_toml.read_text(encoding="utf-8").splitlines():
+        stripped = line.strip()
+        if stripped.startswith("["):
+            in_package = stripped == "[package]"
+        elif in_package:
+            m = re.match(r'version\s*=\s*"([^"]+)"', stripped)
+            if m:
+                return m.group(1).encode()
+    raise RuntimeError(
+        f"could not parse [package].version from {cargo_toml}; "
+        "set EXTDB_EXPECTED_VERSION instead"
+    )
 
 
 def main() -> int:
@@ -27,8 +53,9 @@ def main() -> int:
         fn(buf, size, inp)
         return buf.value
 
+    version = expected_version()
     checks = [
-        (b"9:VERSION", b"0.1"),
+        (b"9:VERSION", version),
         (b"9:LOCK_STATUS", b"[0]"),
         (b"9:OUTPUTSIZE", b"8191"),
         (b"", b'[0,"Error Invalid Message"]'),
@@ -51,8 +78,9 @@ def main() -> int:
 
     # Tiny buffer: payload clamped to outputSize-1.
     got = call(b"9:VERSION", size=3)
-    ok = got == b"0."
-    print(f"{'OK ' if ok else 'FAIL'} tiny-buffer clamp -> {got!r} (expected b'0.')")
+    tiny_expected = version[:2]
+    ok = got == tiny_expected
+    print(f"{'OK ' if ok else 'FAIL'} tiny-buffer clamp -> {got!r} (expected {tiny_expected!r})")
     failures += 0 if ok else 1
 
     # Null function pointer: must not crash, yields empty string.

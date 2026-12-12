@@ -36,7 +36,9 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
-pub const EXTDB_VERSION: &str = "0.5.1";
+/// Wire version reply (`9:VERSION`). Derived from `[package].version`
+/// in Cargo.toml so a version bump there is the only edit needed.
+pub const EXTDB_VERSION: &str = env!("CARGO_PKG_VERSION");
 pub const EXTDB_CONF_VERSION: i64 = 1;
 const FIRST_ID: u64 = 100;
 const MAX_MANUAL_THREADS: usize = 256;
@@ -1397,7 +1399,7 @@ mod tests {
     #[test]
     fn version_and_system_basics() {
         let ext = make_ext("version", "");
-        assert_eq!(ext.call(b"9:VERSION", 100), b"0.5.1");
+        assert_eq!(ext.call(b"9:VERSION", 100), EXTDB_VERSION.as_bytes());
         assert_eq!(ext.call(b"9:LOCK_STATUS", 100), b"[0]");
         assert_eq!(ext.call(b"9:OUTPUTSIZE", 8191), b"8191");
         assert_eq!(
@@ -1424,7 +1426,7 @@ mod tests {
         let ext = make_ext("lock", "");
         assert_eq!(ext.call(b"9:LOCK:secret", 100), b"[1]");
         assert_eq!(ext.call(b"9:LOCK_STATUS", 100), b"[1]");
-        assert_eq!(ext.call(b"9:VERSION", 100), b"0.5.1");
+        assert_eq!(ext.call(b"9:VERSION", 100), EXTDB_VERSION.as_bytes());
         // Locked: setup commands rejected.
         assert_eq!(
             ext.call(b"9:ADD_DATABASE:Database", 100),
@@ -1582,7 +1584,7 @@ mod tests {
             ext.call(b"0:ECHO:x", 100),
             b"[0,\"Error Unknown Protocol\"]"
         );
-        assert_eq!(ext.call(b"9:VERSION", 100), b"0.5.1");
+        assert_eq!(ext.call(b"9:VERSION", 100), EXTDB_VERSION.as_bytes());
         ext.stop();
     }
 

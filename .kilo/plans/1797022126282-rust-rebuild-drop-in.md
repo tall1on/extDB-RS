@@ -11,7 +11,7 @@ Greenfield rebuild of extDB3 1.032 (`Optional/legacy/original_source_code` in th
 | Pool scaling | Default worker count = `2 × available_parallelism` (min 2), **not** capped at 8. Per-DB pool retained cap = worker count. Safe-to-exceed exceptions only: (1) one transient overflow connection for the synchronous path, (2) explicit ini `Thread/Threads` up to a 256 sanity cap. |
 | Linux target | `x86_64-unknown-linux-gnu` built on `ubuntu-22.04` (glibc floor = 22.04). No musl. |
 | Windows target | `x86_64-pc-windows-msvc` with **static CRT** (`+crt-static`) — no VC++ redistributable dependency. |
-| Version | Crate `0.5.1`; `9:VERSION` returns **`"0.5.1"` literally**. ⚠️ Known break: shipped SQF init examples/frameworks abort on `parseNumber _result < 1.026` (`0.5.1 < 1.026`). The bundled PBO `fn_preInit` only checks non-empty, so the addon loads; README/migration note must tell users to drop/adjust that check. Single `EXTDB_VERSION` constant so this is a one-line change later. |
+| Version | Crate `0.5.1`; `9:VERSION` returns **`"0.5.1"`**. ⚠️ Known break: shipped SQF init examples/frameworks abort on `parseNumber _result < 1.026` (`0.5.1 < 1.026`). The bundled PBO `fn_preInit` only checks non-empty, so the addon loads; README/migration note must tell users to drop/adjust that check. `EXTDB_VERSION` is derived via `env!("CARGO_PKG_VERSION")` from Cargo.toml `[package].version`, so bumping the crate version there is the only edit needed. |
 | DB driver | Pure-Rust `mysql` crate v28 (sync `Conn`) + own small pool. No native libmariadb/libmysqlclient, no tokio. |
 
 ### Why a new driver is required (MySQL 8.4)
@@ -50,7 +50,7 @@ Effective output limit everywhere = `outputSize − 1` (original decrements once
 
 `9:` commands, tokenised by `:` (tokens[0] is `"9"`):
 
-- Always allowed (locked or not): `VERSION` → `0.1`; `LOCAL_TIME`/`UTC_TIME` (2-token, and 3-token with offset);
+- Always allowed (locked or not): `VERSION` → crate version (`0.5.1`); `LOCAL_TIME`/`UTC_TIME` (2-token, and 3-token with offset);
   `LOCK_STATUS` → `[1]` if locked else `[0]`; `UPTIME:<MINUTES\|HOURS\|SECONDS>` → bare number;
   `DATEADD:<[Y,M,D,H,M,S]>:<[d,h,m,s]>` → `[1,[Y,M,D,H,M,S]]`.
 - Unlocked only: `LOCK`|`LOCK:<code>` → `[1]`, sets lock state (+code); `UNLOCK` → `[1]` (no-op);
@@ -132,7 +132,7 @@ kept for compat). Line format may be unified timestamped (`[HH:MM:SS.mmm +zzzz] 
 3. `LOCAL_TIME`/`UTC_TIME` offset arrays: apply only the selected component (original switch fallthrough applied
    cumulatively). Indices: 0=year,1=month (ignored, as original), 2=days, 3=hours, 4=mins, 5=secs; scalar = hours.
 4. `UPTIME2` accepted unlocked too (original: locked only).
-5. `9:VERSION` → `"0.1"` (see decision above).
+5. `9:VERSION` → crate version (`"0.5.1"`) (see decision above).
 6. SQL_CUSTOM text mode: `null` conversion emits SQL `NULL` (was bare `objNull`); `time` conversion formats the
    SQF array token as a validated `YYYY-MM-DD HH:MM:SS` literal (was: raw substitution of the array text).
    `mysql_escape` in prepared mode is a no-op (binary binding needs no escaping). Output `remove_quotes` actually
@@ -214,8 +214,8 @@ boundary — a panic must become an error string, never unwind into Arma or kill
    `client_ed25519`/`buffer-pool` features resolve, charset `utf8mb4` vs `utf8mb3` acceptance on 8.4.
    **Gate:** if caching_sha2 full-auth cannot be made to work without TLS, STOP and revisit (options: rustls
    feature + preferred TLS, or `server_key_path` ini key) before writing the pool.
-1. **Scaffold**: Cargo.toml (cdylib+rlib, profiles, windows-sys/libc target deps), FFI shell returning `0.1` for
-   `9:VERSION`, build scripts (below), rename-to-4-filenames packaging. Smoke: load `.so`/`.dll` via python
+1. **Scaffold**: Cargo.toml (cdylib+rlib, profiles, windows-sys/libc target deps), FFI shell returning the crate
+   version for `9:VERSION`, build scripts (below), rename-to-4-filenames packaging. Smoke: load `.so`/`.dll` via python
    `ctypes` and call `RVExtension`.
 2. **Core plumbing**: INI parser + config search/randomize/exit, logger, `timeutil`, SQF parser, results store,
    `9:` dispatcher incl. lock machine, `RESET` skeleton (workers later).
@@ -288,7 +288,7 @@ boundary — a panic must become an error string, never unwind into Arma or kill
 ## Acceptance criteria
 
 1. Drop the built files over an existing `@extDB3` install (same ini, same `sql_custom/*.ini`, same PBO):
-   `9:VERSION` → `0.1`, `ADD_DATABASE`/`ADD_DATABASE_PROTOCOL`/`LOCK` flow works, SQL + SQL_CUSTOM (text and
+   `9:VERSION` → crate version (`0.5.1`), `ADD_DATABASE`/`ADD_DATABASE_PROTOCOL`/`LOCK` flow works, SQL + SQL_CUSTOM (text and
    prepared) + LOG calls return contract-correct results against MySQL 5.7/8.0/8.4 and MariaDB 10.11/11.4.
 2. Stock MySQL 8.4 + fresh `caching_sha2_password` user + no TLS: connects (the headline fix).
 3. 16-core host, stock ini (`Thread=0`): 32 workers, no 8-cap anywhere; explicit `Thread=4` honoured;
