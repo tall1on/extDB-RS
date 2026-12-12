@@ -37,9 +37,9 @@ path over plaintext TCP — no TLS, no server flags).
    `addons/extdb3.pbo` unchanged.
 4. Start the server.
 
-### ⚠️ `9:VERSION` returns `"0.4"` — fix your SQF version gate
+### ⚠️ `9:VERSION` returns `"0.1"` — fix your SQF version gate
 
-extDB-RS reports version `0.4` (crate version). The bundled PBO only
+extDB-RS reports version `0.1`. The bundled PBO only
 checks that the reply is non-empty, so the addon loads fine — **but**
 the community init examples (`init_sql_example.sqf` /
 `init_sql_custom_example.sqf`) and frameworks in the Altis Life family
@@ -91,7 +91,7 @@ No new keys are required; the shipped template works as-is.
   cache warmth; with the default workers that's one worker per logical
   CPU. **Default `false`** (placement left to the OS scheduler):
   interleaved A/B measurement on the bench host showed pinning cost
-  throughput at the 16-worker auto (−28% async `SELECT 1`, −13% table
+  throughput at the 16-worker auto (−29% async `SELECT 1`, −27% table
   rows; see Performance notes) — a woken worker must wait for its
   pinned CPU instead of
   running wherever the scheduler finds a free one. Set `true` to pin
@@ -144,7 +144,7 @@ bool-conversion directionality, positional OUTPUT options…).
 3. `LOCAL_TIME`/`UTC_TIME` offset arrays apply only the selected
    component (original switch fell through cumulatively).
 4. `UPTIME2` works unlocked too.
-5. `9:VERSION` → `"0.4"` (see warning above).
+5. `9:VERSION` → `"0.1"` (see warning above).
 6. SQL_CUSTOM text mode: `null` input emits SQL `NULL` (was a bare
    `objNull`); `time` input emits a validated `'YYYY-MM-DD HH:MM:SS'`
    literal (was raw array text); prepared `mysql_escape` is a no-op;
@@ -193,19 +193,20 @@ Protocols: `SQL` (raw), `SQL_CUSTOM` (ini-defined; see
   strings, and the crate's global packet-buffer pool caps spare
   capacity at 256 KiB per buffer.
 
-### Measured: extDB3 1.033 (C++) vs extDB-RS 0.4 (Rust), 12 Dec 2026
+### Measured: extDB3 1.033 (C++) vs extDB-RS 0.4.2 (Rust), 12 Dec 2026
 
 Head-to-head on a Ryzen 7 9800X3D (8 cores / 16 threads, Windows 11)
-against MySQL 8.4.13 on the LAN (<1 ms RTT). Binaries: stock
+against MySQL 8.4 on the LAN (<1 ms RTT). Binaries: stock
 `extDB3_x64.dll` reporting version **1.033** (1,575,936 B, plus
-`tbbmalloc_x64.dll`) vs a release `extdb3.dll` of extDB-RS (2,608,640 B).
+`tbbmalloc_x64.dll`) vs a release `extdb3.dll` of extDB-RS 0.4.2
+(2,612,224 B; wire `9:VERSION` reports `0.1`).
 Identical C harness (`scripts/bench/`, loads each DLL by path and drives
 the real SQF wire protocol from one client thread, fresh process per
 run): sync `0:` `SELECT 1` ×3,000, sync `0:` table query ×10,000
 (sequential, calling thread), async `2:` `SELECT 1` ×30,000 and async
 `2:` table query ×10,000 (`SELECT * FROM gangs LIMIT 3`, 3 mixed-type
 rows, ~0.5 KiB result, windowed), after warmup. **Median of 10 interleaved reps**
-(two sessions × 5 reps, config order reversed on even reps), zero
+(one session, config order reversed on even reps), zero
 errors in all 30 runs. RAM is the bench process's sampled peak.
 Reproduce with:
 
@@ -222,22 +223,22 @@ Both DLLs ran with `Thread(s) = 0` (auto = 1 worker per logical CPU,
 
 | DLL | Workers | SYNC `SELECT 1` | SYNC table rows | ASYNC `SELECT 1` | ASYNC table rows | Peak private |
 | --- | --- | --- | --- | --- | --- | --- |
-| old | auto (16) | 9,996 | 4,394 | 131,752 | 9,639 | 8.7 MiB |
-| new, affinity off | auto (16) | 11,486 | 7,796 | 119,083 | 88,937 | 3.7 MiB |
-| new, affinity on | auto (16) | 11,618 | 7,618 | 85,828 | 77,168 | 3.4 MiB |
+| old | auto (16) | 9,196 | 4,109 | 123,666 | 9,512 | 8.7 MiB |
+| new, affinity off | auto (16) | 11,480 | 7,685 | 123,887 | 96,973 | 3.7 MiB |
+| new, affinity on | auto (16) | 11,952 | 7,550 | 88,250 | 70,644 | 3.5 MiB |
 
-At matched 16 workers: sync `SELECT 1` +15% vs old, sync table rows
-1.8× old (7,796 vs 4,394 qps — the sync path's formatting/overflow
-connection, worker-count independent), async `SELECT 1` within ~10%
-of old, async table rows 9.2× old, peak private 3.7 vs 8.7 MiB.
+At matched 16 workers: sync `SELECT 1` +25% vs old, sync table rows
+1.9× old (7,685 vs 4,109 qps — the sync path's formatting/overflow
+connection, worker-count independent), async `SELECT 1` at parity
+with old (+0.2%), async table rows 10.2× old, peak private 3.7 vs
+8.7 MiB.
 
 **Pinning does not help at 16 workers**, so `Thread Affinity` stays
 off by default (opt-in via `Thread Affinity = true`): pinned vs
-unpinned is −28% on async `SELECT 1` and −13% on async table rows
+unpinned is −29% on async `SELECT 1` and −27% on async table rows
 (median of 10). Per-rep, pinned was slower on async `SELECT 1` in
-10/10 reps with non-overlapping ranges (pinned max 98,092 qps <
-unpinned min 112,986 qps) and on async table rows in 8/10 reps. The
-sync workloads are unaffected either way (+1% / −2% median, noise —
+9/10 reps and on async table rows in 8/10 reps. The
+sync workloads are unaffected either way (+4% / −2% median, noise —
 the calling thread is never pinned).
 
 The throughput above includes two fixes in this repo: (1) a vendored
