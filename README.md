@@ -2,7 +2,7 @@
 
 <img src="assets/logo.png" alt="extDB-RS logo" width="220">
 
-# extDB-RS
+<hr>
 
 [![Build status](https://img.shields.io/github/actions/workflow/status/tall1on/extDB-RS/build.yml?branch=main&style=flat-square&label=build)](https://github.com/tall1on/extDB-RS/actions/workflows/build.yml)
 [![Release status](https://img.shields.io/github/actions/workflow/status/tall1on/extDB-RS/release.yml?branch=main&style=flat-square&label=release)](https://github.com/tall1on/extDB-RS/actions/workflows/release.yml)
