@@ -91,7 +91,7 @@ No new keys are required; the shipped template works as-is.
   cache warmth; with the default workers that's one worker per logical
   CPU. **Default `false`** (placement left to the OS scheduler):
   interleaved A/B measurement on the bench host showed pinning cost
-  throughput at the 16-worker auto (−29% async `SELECT 1`, −27% table
+  throughput at the 16-worker auto (−22% async `SELECT 1`, −14% table
   rows; see Performance notes) — a woken worker must wait for its
   pinned CPU instead of
   running wherever the scheduler finds a free one. Set `true` to pin
@@ -193,26 +193,26 @@ Protocols: `SQL` (raw), `SQL_CUSTOM` (ini-defined; see
   strings, and the crate's global packet-buffer pool caps spare
   capacity at 256 KiB per buffer.
 
-### Measured: extDB3 1.033 (C++) vs extDB-RS 0.4.2 (Rust), 12 Dec 2026
+### Measured: extDB3 1.033 (C++) vs extDB-RS 0.5.0 (Rust), 12 Dec 2026
 
 Head-to-head on a Ryzen 7 9800X3D (8 cores / 16 threads, Windows 11)
-against MySQL 8.4 on the LAN (<1 ms RTT). Binaries: stock
+against MariaDB 10.1.29 on localhost (127.0.0.1:3306). Binaries: stock
 `extDB3_x64.dll` reporting version **1.033** (1,575,936 B, plus
-`tbbmalloc_x64.dll`) vs a release `extdb3.dll` of extDB-RS 0.4.2
+`tbbmalloc_x64.dll`) vs a release `extdb3.dll` of extDB-RS 0.5.0
 (2,612,224 B; wire `9:VERSION` reports `0.1`).
 Identical C harness (`scripts/bench/`, loads each DLL by path and drives
 the real SQF wire protocol from one client thread, fresh process per
 run): sync `0:` `SELECT 1` ×3,000, sync `0:` table query ×10,000
 (sequential, calling thread), async `2:` `SELECT 1` ×30,000 and async
-`2:` table query ×10,000 (`SELECT * FROM gangs LIMIT 3`, 3 mixed-type
-rows, ~0.5 KiB result, windowed), after warmup. **Median of 10 interleaved reps**
+`2:` table query ×10,000 (`SELECT * FROM vehicles LIMIT 3`, 3 rows ×
+17 columns, windowed), after warmup. **Median of 10 interleaved reps**
 (one session, config order reversed on even reps), zero
 errors in all 30 runs. RAM is the bench process's sampled peak.
 Reproduce with:
 
 ```powershell
 cargo build --release
-./scripts/bench/run-bench.ps1 -Config <your extdb3-conf.ini> -OldDll <old extDB3_x64.dll>
+./scripts/bench/run-bench.ps1 -Config <your extdb3-conf.ini> -OldDll <old extDB3_x64.dll> -TableQuery "SELECT * FROM vehicles LIMIT 3"
 python scripts/bench/aggregate.py <outdir>
 ```
 
@@ -223,22 +223,21 @@ Both DLLs ran with `Thread(s) = 0` (auto = 1 worker per logical CPU,
 
 | DLL | Workers | SYNC `SELECT 1` | SYNC table rows | ASYNC `SELECT 1` | ASYNC table rows | Peak private |
 | --- | --- | --- | --- | --- | --- | --- |
-| old | auto (16) | 9,196 | 4,109 | 123,666 | 9,512 | 8.7 MiB |
-| new, affinity off | auto (16) | 11,480 | 7,685 | 123,887 | 96,973 | 3.7 MiB |
-| new, affinity on | auto (16) | 11,952 | 7,550 | 88,250 | 70,644 | 3.5 MiB |
+| old | auto (16) | 25,899 | 6,280 | 152,239 | 8,498 | 8.6 MiB |
+| new, affinity off | auto (16) | 27,173 | 16,706 | 144,899 | 99,029 | 5.0 MiB |
+| new, affinity on | auto (16) | 25,228 | 16,342 | 112,936 | 85,231 | 4.7 MiB |
 
-At matched 16 workers: sync `SELECT 1` +25% vs old, sync table rows
-1.9× old (7,685 vs 4,109 qps — the sync path's formatting/overflow
-connection, worker-count independent), async `SELECT 1` at parity
-with old (+0.2%), async table rows 10.2× old, peak private 3.7 vs
-8.7 MiB.
+At matched 16 workers: sync `SELECT 1` +5% vs old, sync table rows
+2.7× old (16,706 vs 6,280 qps — the sync path's formatting/overflow
+connection, worker-count independent), async `SELECT 1` −5% vs
+old, async table rows 11.7× old, peak private 5.0 vs 8.6 MiB.
 
 **Pinning does not help at 16 workers**, so `Thread Affinity` stays
 off by default (opt-in via `Thread Affinity = true`): pinned vs
-unpinned is −29% on async `SELECT 1` and −27% on async table rows
+unpinned is −22% on async `SELECT 1` and −14% on async table rows
 (median of 10). Per-rep, pinned was slower on async `SELECT 1` in
-9/10 reps and on async table rows in 8/10 reps. The
-sync workloads are unaffected either way (+4% / −2% median, noise —
+9/10 reps and on async table rows in 10/10 reps. The
+sync workloads move little (−7% / −2% median, ranges overlap —
 the calling thread is never pinned).
 
 The throughput above includes two fixes in this repo: (1) a vendored

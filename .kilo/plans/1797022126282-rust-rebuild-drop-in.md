@@ -11,7 +11,7 @@ Greenfield rebuild of extDB3 1.032 (`Optional/legacy/original_source_code` in th
 | Pool scaling | Default worker count = `2 × available_parallelism` (min 2), **not** capped at 8. Per-DB pool retained cap = worker count. Safe-to-exceed exceptions only: (1) one transient overflow connection for the synchronous path, (2) explicit ini `Thread/Threads` up to a 256 sanity cap. |
 | Linux target | `x86_64-unknown-linux-gnu` built on `ubuntu-22.04` (glibc floor = 22.04). No musl. |
 | Windows target | `x86_64-pc-windows-msvc` with **static CRT** (`+crt-static`) — no VC++ redistributable dependency. |
-| Version | Crate `0.1.0`; `9:VERSION` returns **`"0.1"` literally**. ⚠️ Known break: shipped SQF init examples/frameworks abort on `parseNumber _result < 1.026` (`0.1 < 1.026`). The bundled PBO `fn_preInit` only checks non-empty, so the addon loads; README/migration note must tell users to drop/adjust that check. Single `EXTDB_VERSION` constant so this is a one-line change later. |
+| Version | Crate `0.5.1`; `9:VERSION` returns **`"0.5.1"` literally**. ⚠️ Known break: shipped SQF init examples/frameworks abort on `parseNumber _result < 1.026` (`0.5.1 < 1.026`). The bundled PBO `fn_preInit` only checks non-empty, so the addon loads; README/migration note must tell users to drop/adjust that check. Single `EXTDB_VERSION` constant so this is a one-line change later. |
 | DB driver | Pure-Rust `mysql` crate v28 (sync `Conn`) + own small pool. No native libmariadb/libmysqlclient, no tokio. |
 
 ### Why a new driver is required (MySQL 8.4)
