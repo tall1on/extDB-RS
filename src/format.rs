@@ -336,7 +336,7 @@ pub fn transform_input(
     }
 }
 
-enum InputCow<'a> {
+pub(crate) enum InputCow<'a> {
     Text(Cow<'a, [u8]>),
     Null,
     DateTime(u16, u8, u8, u8, u8, u8),
@@ -344,7 +344,7 @@ enum InputCow<'a> {
 
 /// Cow core of [`transform_input`]: unchanged tokens stay borrowed; each
 /// step allocates only if it actually changes the bytes.
-fn transform_input_cow<'a>(
+pub(crate) fn transform_input_cow<'a>(
     token: &'a [u8],
     opt: &SqlOption,
     strip_chars: &[u8],
@@ -810,7 +810,37 @@ pub(crate) fn append_custom_cell(
     strip_mode: i32,
     scratch: &mut Vec<u8>,
 ) -> Result<(), TransformError> {
-    match resolve_cell(col, value) {
+    let cell = resolve_cell(col, value);
+    // Write plain and quoted values in place. Only transformations
+    // that inspect the bytes need a separate numeric scratch buffer.
+    if !matches!(cell, CellRef::Null | CellRef::Array(_))
+        && !(opt.strip
+            || opt.beguid_convert
+            || opt.bool_convert
+            || opt.string_remove_escape_quotes
+            || opt.string_add_escape_quotes
+            || opt.string_remove_quotes)
+    {
+        if opt.stringify2 {
+            out.push(b'\'');
+        }
+        if opt.stringify {
+            out.push(b'"');
+        }
+        if let CellRef::Text(bytes) = cell {
+            out.extend_from_slice(bytes);
+        } else {
+            push_numeric(out, &cell);
+        }
+        if opt.stringify {
+            out.push(b'"');
+        }
+        if opt.stringify2 {
+            out.push(b'\'');
+        }
+        return Ok(());
+    }
+    match cell {
         CellRef::Null => {
             out.extend_from_slice(if opt.null_convert {
                 b"objNull"
@@ -865,6 +895,13 @@ pub fn format_custom_cell(
 // ---------------------------------------------------------------------------
 // Result assembly
 // ---------------------------------------------------------------------------
+
+/// Reserve room for typical short results, including the closing brackets.
+pub(crate) fn result_buffer() -> Vec<u8> {
+    let mut out = Vec::with_capacity(128);
+    out.extend_from_slice(b"[1,[");
+    out
+}
 
 /// Streams formatted rows into a `[1,[`-opened output buffer. Fields are
 /// written incrementally via [`RowWriter::field_with`] so hot paths never
@@ -1323,6 +1360,30 @@ mod tests {
         }
         out.extend_from_slice(b"]]");
         assert_eq!(out, b"[1,[[1,\"x\"],[\"\"]]]");
+    }
+
+    #[test]
+    fn direct_custom_output_matches_transform_for_all_quote_modes() {
+        for mode in 0..4 {
+            let opt = SqlOption {
+                stringify: mode & 1 != 0,
+                stringify2: mode & 2 != 0,
+                ..Default::default()
+            };
+            for value in [
+                Value::Bytes(Vec::new()),
+                Value::Bytes(b"a'b".to_vec()),
+                Value::Int(-123),
+            ] {
+                let raw = match &value {
+                    Value::Bytes(bytes) => bytes.as_slice(),
+                    _ => b"-123",
+                };
+                let actual =
+                    format_custom_cell(ColumnType::MYSQL_TYPE_VAR_STRING, &value, &opt, b"", 0);
+                assert_eq!(actual, transform_output(raw, &opt, b"", 0));
+            }
+        }
     }
 
     #[test]

@@ -140,18 +140,24 @@ where
         if let Some(id) = set.last_insert_id() {
             insert_id = id;
         }
-        // One small `Vec<ColumnType>` per result set (the `SetColumns`
-        // wrapper does not expose its inner `Arc` for borrowing across
-        // row iteration); rows themselves are passed by reference.
-        let cols: Vec<ColumnType> = set
-            .columns()
-            .as_ref()
-            .iter()
-            .map(|c| c.column_type())
-            .collect();
+        // The metadata borrow must end before iteration. Keep common
+        // projections on the stack, with no width limit for SELECT *.
+        let mut inline = [ColumnType::MYSQL_TYPE_NULL; 32];
+        let wide;
+        let columns = set.columns();
+        let columns = columns.as_ref();
+        let cols = if columns.len() <= inline.len() {
+            for (dst, col) in inline.iter_mut().zip(columns) {
+                *dst = col.column_type();
+            }
+            &inline[..columns.len()]
+        } else {
+            wide = columns.iter().map(|c| c.column_type()).collect::<Vec<_>>();
+            wide.as_slice()
+        };
         for row_res in set.by_ref() {
             let row = row_res.map_err(|e| DbError::from_mysql(kind, e))?;
-            on_row(&cols, &row)?;
+            on_row(cols, &row)?;
         }
     }
     Ok(insert_id)

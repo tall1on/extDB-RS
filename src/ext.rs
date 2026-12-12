@@ -130,7 +130,10 @@ impl std::hash::Hasher for FxHasher {
 
     #[inline]
     fn write_u64(&mut self, n: u64) {
-        self.hash = (self.hash.rotate_left(5) ^ n).wrapping_mul(FX_MULTIPLIER);
+        // Within a shard the low bits are constant. Mix the sequential
+        // per-shard index into the bucket bits before multiplying.
+        let index = n >> RESULT_SHARDS.trailing_zeros();
+        self.hash = (self.hash.rotate_left(5) ^ index).wrapping_mul(FX_MULTIPLIER);
     }
 
     #[inline]
@@ -202,6 +205,7 @@ struct Job {
 const JOB_BATCH: usize = 8;
 
 struct JobQueue {
+    workers: usize,
     state: Mutex<JobQueueState>,
     cond: Condvar,
 }
@@ -212,8 +216,9 @@ struct JobQueueState {
 }
 
 impl JobQueue {
-    fn new() -> Arc<JobQueue> {
+    fn new(workers: usize) -> Arc<JobQueue> {
         Arc::new(JobQueue {
+            workers: workers.max(1),
             state: Mutex::new(JobQueueState {
                 queue: VecDeque::new(),
                 closed: false,
@@ -251,7 +256,9 @@ impl JobQueue {
         let mut st = crate::lock(&self.state);
         loop {
             if !st.queue.is_empty() {
-                let n = JOB_BATCH.min(st.queue.len());
+                // Keep short bursts parallel and balance the tail of a
+                // larger window. Batch only while there's a backlog.
+                let n = (st.queue.len() / self.workers).clamp(1, JOB_BATCH);
                 out.extend(st.queue.drain(..n));
                 return true;
             }
@@ -473,7 +480,7 @@ impl Ext {
     // ------------------------------------------------------------------
 
     fn start_workers(&self) {
-        let queue = JobQueue::new();
+        let queue = JobQueue::new(self.info.max_threads);
         let mut handles = Vec::with_capacity(self.info.max_threads);
         for i in 0..self.info.max_threads {
             let queue = queue.clone();
@@ -681,7 +688,7 @@ impl Ext {
             result
         } else {
             let id = self.save_result(result);
-            format!("[2,\"{id}\"]").into_bytes()
+            result_handle(id)
         }
     }
 
@@ -730,7 +737,7 @@ impl Ext {
             data: data.to_vec(),
             cell: Some(cell),
         });
-        format!("[2,\"{id}\"]").into_bytes()
+        result_handle(id)
     }
 
     // ------------------------------------------------------------------
@@ -1151,6 +1158,14 @@ fn pin_self(cpu: Option<usize>, logger: &Logger, role: &str) {
     }
 }
 
+fn result_handle(id: u64) -> Vec<u8> {
+    let mut out = Vec::with_capacity(26);
+    out.extend_from_slice(b"[2,\"");
+    crate::format::push_u64(&mut out, id);
+    out.extend_from_slice(b"\"]");
+    out
+}
+
 fn worker_loop(queue: Arc<JobQueue>, logger: Arc<Logger>, cpu: Option<usize>) {
     pin_self(cpu, &logger, "worker");
     let mut batch: Vec<Job> = Vec::with_capacity(JOB_BATCH);
@@ -1335,6 +1350,30 @@ mod tests {
             out.extend_from_slice(b"]]");
             out
         }
+    }
+
+    #[test]
+    fn queue_shares_short_bursts_and_drains_backlogs_in_order() {
+        let queue = JobQueue::new(4);
+        let mut batch = Vec::new();
+        let mut received = Vec::new();
+        for id in 0..32 {
+            assert!(queue.push(Job {
+                protocol: Arc::new(EchoProtocol),
+                data: vec![id],
+                cell: None,
+            }));
+        }
+        queue.close();
+        while queue.pop_batch(&mut batch) {
+            if received.is_empty() {
+                assert_eq!(batch.len(), JOB_BATCH);
+            } else if received.len() >= 28 {
+                assert_eq!(batch.len(), 1);
+            }
+            received.extend(batch.drain(..).map(|job| job.data[0]));
+        }
+        assert_eq!(received, (0..32).collect::<Vec<u8>>());
     }
 
     fn register_echo(ext: &Ext, name: &str) {

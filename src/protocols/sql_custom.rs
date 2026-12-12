@@ -22,7 +22,8 @@ use crate::beguid::parse_leading_i64;
 use crate::config::IniFile;
 use crate::db::{self, DbError, DbErrorKind};
 use crate::format::{
-    append_custom_cell, transform_input, InputValue, RowWriter, SqlOption, TransformError,
+    append_custom_cell, push_u64, result_buffer, transform_input_cow, InputCow, RowWriter,
+    SqlOption, TransformError,
 };
 use crate::pool::{Checkout, DatabasePool};
 use crate::slowlog::SlowQueryLog;
@@ -359,14 +360,13 @@ enum AttemptError {
     Retryable(DbError),
 }
 
-fn substitute_single_pass(sql: &str, transformed: &[Vec<u8>]) -> String {
+fn substitute_single_pass<T: AsRef<[u8]>>(sql: &str, transformed: &[T]) -> String {
     // Replaces $CUSTOM_<n>$ for n in 1..=transformed.len() in one pass;
     // unknown indices are left literal (server will reject, as before).
-    // Bulk-copies the spans between `$` occurrences and builds the result
-    // in a single allocation (exact capacity; `from_utf8` avoids the
-    // second copy of the previous lossy conversion on the valid path).
+    // Reserve for one use of each token. Repeated placeholders can grow
+    // the buffer. Valid UTF-8 reuses its allocation below.
     let bytes = sql.as_bytes();
-    let capacity = bytes.len() + transformed.iter().map(|v| v.len()).sum::<usize>();
+    let capacity = bytes.len() + transformed.iter().map(|v| v.as_ref().len()).sum::<usize>();
     let mut out: Vec<u8> = Vec::with_capacity(capacity);
     let mut i = 0usize;
     while i < bytes.len() {
@@ -400,7 +400,7 @@ fn substitute_single_pass(sql: &str, transformed: &[Vec<u8>]) -> String {
                 && n >= 1
                 && n <= transformed.len()
             {
-                out.extend_from_slice(&transformed[n - 1]);
+                out.extend_from_slice(transformed[n - 1].as_ref());
                 i = j + 1;
                 replaced = true;
             }
@@ -431,13 +431,13 @@ fn token_for<'t>(tokens: &'t [Cow<'_, [u8]>], opt: &SqlOption) -> Result<&'t [u8
 /// Shared input-transform error mapping for both execution modes. The
 /// prepared path discards the connection on ext errors (original reset the
 /// session); the text path does not — preserved via `prepared`.
-fn transform_token(
-    token: &[u8],
+fn transform_token<'a>(
+    token: &'a [u8],
     opt: &SqlOption,
     call: &Call,
     prepared: bool,
-) -> Result<InputValue, AttemptError> {
-    match transform_input(
+) -> Result<InputCow<'a>, AttemptError> {
+    match transform_input_cow(
         token,
         opt,
         &call.strip_chars,
@@ -464,18 +464,18 @@ impl SqlCustomProtocol {
         tokens: &[Cow<'_, [u8]>],
         checkout: &mut Checkout,
     ) -> Result<Vec<u8>, AttemptError> {
-        let mut out: Vec<u8> = b"[1,[".to_vec();
+        let mut out = result_buffer();
         let mut insert_id: u64 = 0;
         let mut scratch: Vec<u8> = Vec::new();
         {
             let mut writer = RowWriter::new(&mut out);
             for (stmt_idx, stmt) in call.sql.iter().enumerate() {
                 // Transform each input option (list order = placeholder order).
-                let mut transformed: Vec<Vec<u8>> = Vec::with_capacity(stmt.input_options.len());
+                let mut transformed = Vec::with_capacity(stmt.input_options.len());
                 for opt in &stmt.input_options {
                     let token = token_for(tokens, opt)?;
                     match transform_token(token, opt, call, false)? {
-                        InputValue::Text(b) => transformed.push(b),
+                        InputCow::Text(b) => transformed.push(b),
                         // Text mode never yields non-Text by construction.
                         _ => {
                             return Err(AttemptError::Fatal(
@@ -484,12 +484,18 @@ impl SqlCustomProtocol {
                         }
                     }
                 }
-                let sql = substitute_single_pass(&stmt.sql, &transformed);
+                let substituted;
+                let sql = if transformed.is_empty() {
+                    stmt.sql.as_str()
+                } else {
+                    substituted = substitute_single_pass(&stmt.sql, &transformed);
+                    &substituted
+                };
                 // Slow-log timing covers the DB execution only (checkout
                 // excluded); the label uses the ini template, never the
                 // substituted values.
                 let slow_start = self.slow_log.as_ref().map(|_| Instant::now());
-                let result = db::text_query(checkout.conn(), &sql, |cols, row| {
+                let result = db::text_query(checkout.conn(), sql, |cols, row| {
                     format_row(
                         &mut writer,
                         cols,
@@ -526,7 +532,7 @@ impl SqlCustomProtocol {
         tokens: &[Cow<'_, [u8]>],
         checkout: &mut Checkout,
     ) -> Result<Vec<u8>, AttemptError> {
-        let mut out: Vec<u8> = b"[1,[".to_vec();
+        let mut out = result_buffer();
         let mut insert_id: u64 = 0;
         let mut scratch: Vec<u8> = Vec::new();
         {
@@ -536,9 +542,9 @@ impl SqlCustomProtocol {
                 for opt in &stmt.input_options {
                     let token = token_for(tokens, opt)?;
                     match transform_token(token, opt, call, true)? {
-                        InputValue::Text(b) => params.push(mysql::Value::Bytes(b)),
-                        InputValue::Null => params.push(mysql::Value::NULL),
-                        InputValue::DateTime(y, mo, d, h, mi, se) => {
+                        InputCow::Text(b) => params.push(mysql::Value::Bytes(b.into_owned())),
+                        InputCow::Null => params.push(mysql::Value::NULL),
+                        InputCow::DateTime(y, mo, d, h, mi, se) => {
                             params.push(mysql::Value::Date(y, mo, d, h, mi, se, 0))
                         }
                     }
@@ -616,25 +622,24 @@ fn format_row(
 /// InsertID wrapping follows the original byte-for-byte:
 /// `[1,[<id>,[[...rows...]]]]` (note the nested brackets).
 fn finish_result(mut out: Vec<u8>, call: &Call, insert_id: u64) -> Vec<u8> {
-    if call.return_insert_id {
-        // Rebuild: "[1,[" -> "[1,[<id>,[" ... rows ... "]]]"
-        let mut result: Vec<u8> = b"[1,[".to_vec();
-        result.extend_from_slice(insert_id.to_string().as_bytes());
-        result.push(b',');
-        result.push(b'[');
-        result.extend_from_slice(&out[4..]); // rows body after "[1,["
-        out = result;
-    } else if call.return_insert_id_string {
-        let mut result: Vec<u8> = b"[1,[\"".to_vec();
-        result.extend_from_slice(insert_id.to_string().as_bytes());
-        result.extend_from_slice(b"\",[");
-        result.extend_from_slice(&out[4..]);
-        out = result;
-    }
-    out.extend_from_slice(b"]]");
     if call.return_insert_id || call.return_insert_id_string {
+        // Append the prefix in spare capacity and move it ahead of the rows.
+        // The common INSERT with no rows needs no movement.
+        let end = out.len();
+        let quoted = !call.return_insert_id;
+        if quoted {
+            out.push(b'"');
+        }
+        push_u64(&mut out, insert_id);
+        if quoted {
+            out.push(b'"');
+        }
+        out.extend_from_slice(b",[");
+        let added = out.len() - end;
+        out[4..].rotate_right(added);
         out.push(b']');
     }
+    out.extend_from_slice(b"]]");
     out
 }
 
@@ -859,6 +864,12 @@ OUTPUT = string-9
             w.row(&[b"1".to_vec()]);
         }
         assert_eq!(finish_result(out, &call, 7), b"[1,[\"7\",[[1]]]]");
+        assert_eq!(
+            finish_result(result_buffer(), &call, u64::MAX),
+            b"[1,[\"18446744073709551615\",[]]]"
+        );
+        call.return_insert_id = true;
+        assert_eq!(finish_result(result_buffer(), &call, 0), b"[1,[0,[]]]");
     }
 
     #[test]

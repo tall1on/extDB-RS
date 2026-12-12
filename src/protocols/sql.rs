@@ -72,7 +72,7 @@ impl Protocol for SqlProtocol {
             Ok(c) => c,
             Err(e) => return e.error_string().to_vec(),
         };
-        let mut out: Vec<u8> = b"[1,[".to_vec();
+        let mut out = crate::format::result_buffer();
         let string_mode = self.string_mode;
         let null_obj = self.null_obj;
         // Timed only when slow logging is opted in (checkout excluded).
