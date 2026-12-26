@@ -66,9 +66,9 @@ does not imply endorsement of extDB-RS by its creator.
 
 Third-party Rust components
 ---------------------------
-The mysql_common crate is vendored under vendor/mysql_common
-(MIT OR Apache-2.0; see vendor/mysql_common/LICENSE-MIT and
-vendor/mysql_common/LICENSE-APACHE, with local patches marked
+The mysql and mysql_common crates are vendored under vendor/mysql and
+vendor/mysql_common (MIT OR Apache-2.0; see LICENSE-MIT and
+LICENSE-APACHE in each folder, with local patches marked
 "extDB-RS patch" in the source). Release packages list every
 remaining dependency from Cargo.lock, with licence texts, in
 licenses/THIRD-PARTY-NOTICES.txt (generated at packaging time).

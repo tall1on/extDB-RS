@@ -90,6 +90,18 @@ def main() -> int:
     print(f"{'OK ' if ok else 'FAIL'} null function -> {buf.value!r}")
     failures += 0 if ok else 1
 
+    # Remaining exports of extDB3 1.033.
+    buf = ctypes.create_string_buffer(64)
+    lib.RVExtensionVersion.restype = None
+    lib.RVExtensionVersion(buf, 64)
+    ok = buf.value.startswith(b"extDB3 v1033")
+    print(f"{'OK ' if ok else 'FAIL'} RVExtensionVersion -> {buf.value!r}")
+    failures += 0 if ok else 1
+    code = lib.RVExtensionArgs(buf, 64, b"", None, 0)
+    ok = code == 0 and buf.value == b"not supported"
+    print(f"{'OK ' if ok else 'FAIL'} RVExtensionArgs -> {code}, {buf.value!r}")
+    failures += 0 if ok else 1
+
     print("SMOKE", "FAILED" if failures else "OK", f"({failures} failures)")
     return 1 if failures else 0
 

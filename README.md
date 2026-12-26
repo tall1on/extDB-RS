@@ -1,6 +1,6 @@
 <div align="center">
 
-<img src="assets/logo.png" alt="extDB-RS logo" width="220">
+<img src="assets/logo.webp" alt="extDB-RS logo" width="220">
 
 <hr>
 
@@ -39,9 +39,9 @@ path over plaintext TCP — no TLS, no server flags).
    `addons/extdb3.pbo` unchanged.
 4. Start the server.
 
-### ⚠️ `9:VERSION` returns `"0.5.1"` — fix your SQF version gate
+### ⚠️ `9:VERSION` returns `"0.5.2"` — fix your SQF version gate
 
-extDB-RS reports version `0.5.1`. The bundled PBO only
+extDB-RS reports version `0.5.2`. The bundled PBO only
 checks that the reply is non-empty, so the addon loads fine — **but**
 the community init examples (`init_sql_example.sqf` /
 `init_sql_custom_example.sqf`) and frameworks in the Altis Life family
@@ -54,6 +54,15 @@ if (parseNumber _result < 1.026) exitWith { diag_log "extDB3 version too old"; }
 
 Drop or relax that check (e.g. only require a non-empty result) when
 adopting extDB-RS. This is the one deliberate wire-visible break.
+
+### Updating from extDB-RS 0.5.1 or older
+
+Those versions stored prepared `string`/`string2` inputs **without** the
+quotes extDB3 stores (`hello` instead of `"hello"`). This is back to the
+extDB3 behaviour. If you wrote your `sql_custom` files for extDB-RS and
+want plain values, use the bare number (`SQL1_INPUTS = 1`, not
+`string-1`) in prepared calls. Rows written by those versions keep their
+unquoted text, so compare them before mixing.
 
 ## MySQL 8.4 / MariaDB account notes
 
@@ -84,7 +93,8 @@ No new keys are required; the shipped template works as-is.
   separately: 16 workers on an 8-core/16-thread CPU such as the
   9800X3D). Manual values 1–256 are honoured; set one above the
   logical-CPU count to oversubscribe deliberately. ⚠️ Each registered
-  database keeps up to *worker-count* pooled connections: with
+  database keeps up to *worker-count* pooled connections plus one spare
+  for synchronous calls: with
   `Thread=0` on a 64-logical-CPU host and several `[Database]`
   sections, total connections can approach `64 × sections` — check
   your server's `max_connections`.
@@ -105,9 +115,10 @@ No new keys are required; the shipped template works as-is.
   that thread belongs to the host process.
 - `Main.Allow Reset` — enables `9:RESET`.
 - `Main.Randomize Config File` — renames the ini to
-  `extdb3-conf-<8 random chars>.ini` after loading (direct-next-to-library
-  discovery only, as before).
-- `Log.Flush` — flush the log file after every record (default on).
+  `extdb3-conf-<8 random chars>.ini` after the first load. Later starts
+  find the renamed file next to the library.
+- `Log.Flush` — flush the log file after every record (default on). When
+  off, lines are written once per second and on shutdown.
 - `Log.Slow Query Log` — **opt-in** (default off) slow-query logging to
   the main log. No fixed-ms threshold: each statement (SQL + SQL_CUSTOM,
   connection checkout excluded) is judged against the **global typical**
@@ -121,12 +132,16 @@ No new keys are required; the shipped template works as-is.
   Lines include the statement text (SQL_CUSTOM ini templates, never
   bound/substituted values) — leave off if raw SQL may carry secrets.
 
-Config discovery: next to the library first, then one directory up
-(`extdb3-conf*.ini`, deterministic). Missing file or `Version != 1`
+Config discovery: `extdb3-conf.ini` next to the library, then a renamed
+`extdb3-conf*.ini` next to the library, then one directory up
+(deterministic). Missing file or `Version != 1`
 aborts startup (fail-fast, as the original).
 
-Logs go to `logs/<Y>/<M>/<D>/<H>-<M>-<S>` next to the config,
-rotating at 100 MiB × 3 files.
+Logs go to `logs/<Y>/<M>/<D>/<H>-<M>-<S>.log` next to the config,
+rotating at 100 MiB into `.1.log` to `.3.log`. File names, line endings
+(CRLF on Windows) and the `[time offset] [Thread id]` prefix match
+extDB3. Failed calls are logged with the server's error message and the
+input that caused them; that input can contain player data.
 
 ## Behaviour fixes vs extDB3 1.032 (changelog)
 
@@ -146,28 +161,30 @@ bool-conversion directionality, positional OUTPUT options…).
 3. `LOCAL_TIME`/`UTC_TIME` offset arrays apply only the selected
    component (original switch fell through cumulatively).
 4. `UPTIME2` works unlocked too.
-5. `9:VERSION` → `"0.5.1"` (see warning above).
-6. SQL_CUSTOM text mode: `null` input emits SQL `NULL` (was a bare
+5. `9:VERSION` → `"0.5.2"` (see warning above).
+6. A lost database connection is replaced for all pooled connections at
+   once, and the statement that noticed it is repeated once.
+7. SQL_CUSTOM text mode: `null` input emits SQL `NULL` (was a bare
    `objNull`); `time` input emits a validated `'YYYY-MM-DD HH:MM:SS'`
    literal (was raw array text); prepared `mysql_escape` is a no-op;
    OUTPUT `remove_quotes` is actually applied (was ignored);
    `time`/`mysql_escape` in OUTPUT lists are accepted-and-ignored
    instead of failing init.
-7. Strip-chars mode 2 on **input** aborts with
+8. Strip-chars mode 2 on **input** aborts with
    `[0,"Error Strip Char Found"]` in both modes (prepared original
    swallowed it).
-8. `beguid` on unparsable SteamID → `"ERROR"` everywhere.
-9. Single-pass `$CUSTOM_n$` substitution (a token containing
+9. `beguid` on unparsable SteamID → `"ERROR"` everywhere.
+10. Single-pass `$CUSTOM_n$` substitution (a token containing
    `$CUSTOM_2$` can no longer be re-substituted — injection fix).
-10. Multi-part chunks split on UTF-8 char boundaries.
-11. No crashes on malformed input: the dispatcher is fuzz-tested,
+11. Multi-part chunks split on UTF-8 char boundaries.
+12. No crashes on malformed input: the dispatcher is fuzz-tested,
     output writes are clamped to `outputSize-1`, config/log path
     traversal is rejected (LOG filenames must sit directly in the log
     directory).
 
 Also fixed en passant: `Thread` (singular, as shipped) is honoured;
-highest-input validation in SQL_CUSTOM is the max across **all**
-statements of a call (original read a moved-from variable).
+settings such as `Prepared Statement = False` are read case-insensitively
+(the original only knew lowercase and used the default otherwise).
 
 ## Wire protocol (unchanged)
 
@@ -184,16 +201,27 @@ Protocols: `SQL` (raw), `SQL_CUSTOM` (ini-defined; see
 ## Performance notes
 
 - Pure-Rust `mysql` crate (v28) with a small purpose-built pool:
-  prepared statements are cached per connection by the crate; rows are
-  streamed straight into the output buffer (no row materialisation);
+  prepared statements are cached per connection by the crate; cells are
+  formatted straight from the network packet into the output buffer,
+  with no allocation per row or cell (vendored `mysql` patch);
   default workers = 1 per logical CPU. Worker pinning to logical CPUs
   (`Main.Thread Affinity`) is **off by default** — measured slower
   than OS-scheduler placement (see the numbers below).
   Per-connection packet buffers start at 8 KiB (vendored
-  `mysql_common` patch; they grow on demand and shrink back after
-  oversized packets), column definitions no longer copy their name
-  strings, and the crate's global packet-buffer pool caps spare
-  capacity at 256 KiB per buffer.
+  `mysql_common` patch). They grow on demand, are read in 64 KiB steps
+  while a large result comes in, and shrink back afterwards. Column
+  definitions no longer copy their name strings. Packet buffers are
+  reused per worker thread instead of through one pool shared by all of
+  them (vendored `mysql` patch), and keep at most 256 KiB each. The
+  numbers below are from **before** these `mysql` patches and the 64 KiB
+  reads; those are not measured yet.
+- Pooled connections are used without a ping first: a dead one is
+  noticed by the statement itself, which is then repeated once on a new
+  connection. The spare connection for synchronous calls stays open, so
+  the Arma thread rarely has to wait for a database login.
+- The same vendored patch keeps multi-statement queries disabled, as in
+  extDB3: `SELECT 1; DROP TABLE x` is rejected by the server. (Upstream
+  always enables them.)
 
 ### Measured: extDB3 1.033 (C++) vs extDB-RS 0.5.0 (Rust), 12 Dec 2026
 
@@ -201,8 +229,7 @@ Head-to-head on a Ryzen 7 9800X3D (8 cores / 16 threads, Windows 11)
 against MariaDB 10.1.29 on localhost (127.0.0.1:3306). Binaries: stock
 `extDB3_x64.dll` reporting version **1.033** (1,575,936 B, plus
 `tbbmalloc_x64.dll`) vs a release `extdb3.dll` of extDB-RS 0.5.0
-(2,612,224 B; that build's wire `9:VERSION` reported `0.1` — current
-builds report the crate version, `0.5.1`).
+(2,612,224 B).
 Identical C harness (`scripts/bench/`, loads each DLL by path and drives
 the real SQF wire protocol from one client thread, fresh process per
 run): sync `0:` `SELECT 1` ×3,000, sync `0:` table query ×10,000
@@ -249,8 +276,10 @@ patch to `mysql_common` (`vendor/mysql_common`, applied via
 at 8 KiB instead of upstream's 2 × 4 MiB preallocation (buffers grow
 on demand and shrink back after oversized packets; the preallocation
 also dominated per-connection RAM), and (2) dispatch-glue hardening
-in `src/ext.rs`: a batch-draining MPMC job queue (replacing a
-`Mutex<Receiver>` gate), sharded per-job result cells (replacing one
+in `src/ext.rs`: an MPMC job queue (replacing a `Mutex<Receiver>` gate;
+the measured build drained it in batches of up to 8, which could hold
+fast jobs behind a slow one, so workers now take one job at a time —
+**not re-measured yet**), sharded per-job result cells (replacing one
 global results mutex), and the protocol resolved once at submit time
 and carried in the job (submit-only throughput measured at ~2.8M qps
 through the same harness). Building this repo includes both fixes;
@@ -324,11 +353,12 @@ repackaging permission, and bundled-component terms.
 Release packages include a `licenses/` folder with the GPL text,
 `NOTICE`, `extDB3-License.txt` (CC BY-NC-ND 4.0 — applies only to the
 bundled `addons/extdb3.pbo`, shipped unmodified),
-`extDB3-License-FLOSS-Exception.txt`, the vendored `mysql_common`
-licence texts, and a generated `THIRD-PARTY-NOTICES.txt`; a
+`extDB3-License-FLOSS-Exception.txt`, the licence texts of
+the vendored `mysql` and `mysql_common`, and a generated `THIRD-PARTY-NOTICES.txt`; a
 `SOURCE.txt` at the package root names the source repository, tag,
 and commit for the build.
 
 ### Third-party components
 
+- [`mysql`](vendor/mysql) — MIT/Apache-2.0 ([MIT](vendor/mysql/LICENSE-MIT) / [Apache-2.0](vendor/mysql/LICENSE-APACHE)), vendored fork under `vendor/mysql` (v28.0.4, via `[patch.crates-io]`); adds borrowed row access and per-thread packet buffers.
 - [`mysql_common`](vendor/mysql_common) — MIT/Apache-2.0 ([MIT](vendor/mysql_common/LICENSE-MIT) / [Apache-2.0](vendor/mysql_common/LICENSE-APACHE)), vendored fork under `vendor/mysql_common` (v0.37.3, via `[patch.crates-io]`); patches per-connection packet buffers to start at 8 KiB instead of upstream's 2 × 4 MiB preallocation.

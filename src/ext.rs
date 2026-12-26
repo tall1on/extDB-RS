@@ -36,8 +36,9 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
-/// Wire version reply (`9:VERSION`). Derived from `[package].version`
-/// in Cargo.toml so a version bump there is the only edit needed.
+/// Wire version reply (`9:VERSION`): deliberately our own version, not an
+/// extDB3 number. Derived from `[package].version` in Cargo.toml so a
+/// version bump there is the only edit needed.
 pub const EXTDB_VERSION: &str = env!("CARGO_PKG_VERSION");
 pub const EXTDB_CONF_VERSION: i64 = 1;
 const FIRST_ID: u64 = 100;
@@ -201,13 +202,9 @@ struct Job {
     cell: Option<Arc<ResultCell>>,
 }
 
-/// MPMC job queue: one mutex + condvar, but workers drain in batches
-/// (`JOB_BATCH` jobs per lock acquisition) instead of serializing every
-/// single pop through a `Mutex<Receiver>` gate around a blocking recv.
-const JOB_BATCH: usize = 8;
-
+/// MPMC job queue. Workers take one job at a time: a job taken in advance
+/// would wait behind a slow query while other workers are idle.
 struct JobQueue {
-    workers: usize,
     state: Mutex<JobQueueState>,
     cond: Condvar,
 }
@@ -215,15 +212,18 @@ struct JobQueue {
 struct JobQueueState {
     queue: VecDeque<Job>,
     closed: bool,
+    /// Workers blocked on `cond`. A push while it is 0 skips the wake-up
+    /// call; busy workers look at the queue again before they block.
+    sleeping: usize,
 }
 
 impl JobQueue {
-    fn new(workers: usize) -> Arc<JobQueue> {
+    fn new() -> Arc<JobQueue> {
         Arc::new(JobQueue {
-            workers: workers.max(1),
             state: Mutex::new(JobQueueState {
                 queue: VecDeque::new(),
                 closed: false,
+                sleeping: 0,
             }),
             cond: Condvar::new(),
         })
@@ -231,14 +231,17 @@ impl JobQueue {
 
     /// Returns false when the queue is closed (job dropped by caller).
     fn push(&self, job: Job) -> bool {
-        {
+        let wake = {
             let mut st = crate::lock(&self.state);
             if st.closed {
                 return false;
             }
             st.queue.push_back(job);
+            st.sleeping > 0
+        };
+        if wake {
+            self.cond.notify_one();
         }
-        self.cond.notify_one();
         true
     }
 
@@ -250,24 +253,20 @@ impl JobQueue {
         self.cond.notify_all();
     }
 
-    /// Move up to `JOB_BATCH` queued jobs into `out`. Returns false when
-    /// the queue is closed and fully drained (worker exit signal).
-    /// Queued jobs are always drained before exit, matching the old
-    /// mpsc channel-close semantics.
-    fn pop_batch(&self, out: &mut Vec<Job>) -> bool {
+    /// Next queued job. `None` when the queue is closed and fully drained
+    /// (worker exit signal); queued jobs always run before the exit.
+    fn pop(&self) -> Option<Job> {
         let mut st = crate::lock(&self.state);
         loop {
-            if !st.queue.is_empty() {
-                // Keep short bursts parallel and balance the tail of a
-                // larger window. Batch only while there's a backlog.
-                let n = (st.queue.len() / self.workers).clamp(1, JOB_BATCH);
-                out.extend(st.queue.drain(..n));
-                return true;
+            if let Some(job) = st.queue.pop_front() {
+                return Some(job);
             }
             if st.closed {
-                return false;
+                return None;
             }
+            st.sleeping += 1;
             st = self.cond.wait(st).unwrap_or_else(|e| e.into_inner());
+            st.sleeping -= 1;
         }
     }
 }
@@ -330,13 +329,14 @@ impl Ext {
         let logger_flush = ini.get_bool("Log", "Flush", true);
         let (logger, log_dir) = make_main_logger(&base_path, Some(logger_flush));
         logger.info("extDB3: https://github.com/tall1on/extDB-RS");
-        logger.info(&format!("extDB3: Version: {}", EXTDB_VERSION));
+        logger.info(&format!("extDB3: Version: {EXTDB_VERSION}"));
         #[cfg(windows)]
         logger.info("extDB3: Windows Version");
         #[cfg(unix)]
         logger.info("extDB3: Linux Version");
 
-        // Randomize once, only when found directly next to the library.
+        // Randomize once: a config that was found by searching has already
+        // been renamed.
         if !discovered.found_via_search && ini.get_bool("Main", "Randomize Config File", false) {
             let _ = config::randomize(&discovered.path);
         }
@@ -368,14 +368,11 @@ impl Ext {
         base_path: PathBuf,
         preset_logger: Option<(Arc<Logger>, PathBuf)>,
     ) -> Ext {
-        // Bound the `mysql` crate's global packet-buffer pool before its
-        // first use (it is initialised lazily on the first connect, which
-        // can only happen after this constructor returns and a protocol
-        // is registered, so no worker can race this). Upstream retains
-        // up to 128 pooled buffers with up to 4 MiB spare capacity each;
-        // cap spare capacity at 256 KiB per buffer (packets larger than
-        // that still work — `shrink_to` clamps at the packet length).
-        // An explicit user setting in the environment wins.
+        // The driver keeps up to two packet buffers per thread for reuse,
+        // each with up to 4 MiB of spare capacity by default. Cap that at
+        // 256 KiB (larger packets still work, their buffer shrinks after
+        // use) before the first connect, which is when it is read. An
+        // explicit user setting in the environment wins.
         if std::env::var_os("RUST_MYSQL_BUFFER_SIZE_CAP").is_none() {
             std::env::set_var("RUST_MYSQL_BUFFER_SIZE_CAP", "262144");
         }
@@ -475,6 +472,7 @@ impl Ext {
         if let Some(h) = crate::lock(&self.reaper).take() {
             let _ = h.join();
         }
+        crate::logger::flush_buffered();
     }
 
     // ------------------------------------------------------------------
@@ -482,7 +480,7 @@ impl Ext {
     // ------------------------------------------------------------------
 
     fn start_workers(&self) {
-        let queue = JobQueue::new(self.info.max_threads);
+        let queue = JobQueue::new();
         let mut handles = Vec::with_capacity(self.info.max_threads);
         for i in 0..self.info.max_threads {
             let queue = queue.clone();
@@ -541,6 +539,7 @@ impl Ext {
                             return;
                         }
                         std::thread::sleep(Duration::from_secs(1));
+                        crate::logger::flush_buffered();
                     }
                     if shutdown.load(Ordering::SeqCst) {
                         return;
@@ -829,11 +828,14 @@ impl Ext {
                 let pool = crate::read(&self.shared.pools).get(db_id).cloned();
                 let Some(pool) = pool else {
                     // Original init() fails when the database is unknown.
+                    self.logger().info(&format!(
+                        "extDB3: {protocol}: No Database Connection: {db_id}"
+                    ));
                     return b"[0,\"Failed to Load Protocol\"]".to_vec();
                 };
                 if protocol.eq_ignore_ascii_case("SQL") {
                     Ok(Arc::new(
-                        SqlProtocol::new(pool, init_data)
+                        SqlProtocol::new(pool, self.shared.logger.clone(), init_data)
                             .with_slow_log(self.shared.slow_log.clone()),
                     ))
                 } else if protocol.eq_ignore_ascii_case("SQL_CUSTOM") {
@@ -919,7 +921,16 @@ impl Ext {
             ));
             return None;
         }
-        let loaded = sql_custom::load_from_path(&path)?;
+        let loaded = match sql_custom::load_from_path(&path) {
+            Ok(loaded) => loaded,
+            Err(reasons) => {
+                for reason in reasons {
+                    self.logger()
+                        .info(&format!("extDB3: SQL_CUSTOM Config Error: {reason}"));
+                }
+                return None;
+            }
+        };
         {
             let total = self
                 .shared
@@ -931,7 +942,8 @@ impl Ext {
                 .store(total.max(64), Ordering::Relaxed);
         }
         Some(Arc::new(
-            SqlCustomProtocol::new(pool, loaded).with_slow_log(self.shared.slow_log.clone()),
+            SqlCustomProtocol::new(pool, self.shared.logger.clone(), loaded)
+                .with_slow_log(self.shared.slow_log.clone()),
         ))
     }
 
@@ -1170,17 +1182,11 @@ fn result_handle(id: u64) -> Vec<u8> {
 
 fn worker_loop(queue: Arc<JobQueue>, logger: Arc<Logger>, cpu: Option<usize>) {
     pin_self(cpu, &logger, "worker");
-    let mut batch: Vec<Job> = Vec::with_capacity(JOB_BATCH);
-    loop {
-        batch.clear();
-        if !queue.pop_batch(&mut batch) {
-            return; // queue closed and drained: shutdown
-        }
-        for job in batch.drain(..) {
-            let result = call_catching(&job.protocol, &job.data, true);
-            if let Some(cell) = &job.cell {
-                cell.complete(result);
-            }
+    // Ends when the queue is closed and drained (shutdown / RESET).
+    while let Some(job) = queue.pop() {
+        let result = call_catching(&job.protocol, &job.data, true);
+        if let Some(cell) = &job.cell {
+            cell.complete(result);
         }
     }
 }
@@ -1355,10 +1361,8 @@ mod tests {
     }
 
     #[test]
-    fn queue_shares_short_bursts_and_drains_backlogs_in_order() {
-        let queue = JobQueue::new(4);
-        let mut batch = Vec::new();
-        let mut received = Vec::new();
+    fn queue_drains_in_order_before_closing() {
+        let queue = JobQueue::new();
         for id in 0..32 {
             assert!(queue.push(Job {
                 protocol: Arc::new(EchoProtocol),
@@ -1367,15 +1371,103 @@ mod tests {
             }));
         }
         queue.close();
-        while queue.pop_batch(&mut batch) {
-            if received.is_empty() {
-                assert_eq!(batch.len(), JOB_BATCH);
-            } else if received.len() >= 28 {
-                assert_eq!(batch.len(), 1);
-            }
-            received.extend(batch.drain(..).map(|job| job.data[0]));
-        }
+        let received: Vec<u8> = std::iter::from_fn(|| queue.pop())
+            .map(|job| job.data[0])
+            .collect();
         assert_eq!(received, (0..32).collect::<Vec<u8>>());
+    }
+
+    #[test]
+    fn no_wakeup_is_lost_between_busy_and_sleeping_workers() {
+        struct Count(AtomicUsize);
+        impl Protocol for Count {
+            fn call(&self, _input: &[u8], _async_: bool) -> Vec<u8> {
+                self.0.fetch_add(1, Ordering::SeqCst);
+                Vec::new()
+            }
+        }
+        let queue = JobQueue::new();
+        let count = Arc::new(Count(AtomicUsize::new(0)));
+        let workers: Vec<_> = (0..4)
+            .map(|_| {
+                let queue = queue.clone();
+                std::thread::spawn(move || {
+                    while let Some(job) = queue.pop() {
+                        job.protocol.call(&job.data, true);
+                    }
+                })
+            })
+            .collect();
+        let mut pushed = 0;
+        // Bursts of 1 to 8 jobs; each must finish without a further push,
+        // whatever mix of busy, waking and sleeping workers it meets.
+        for burst in 0..2000usize {
+            for _ in 0..=burst % 8 {
+                let protocol: Arc<dyn Protocol> = count.clone();
+                assert!(queue.push(Job {
+                    protocol,
+                    data: Vec::new(),
+                    cell: None,
+                }));
+                pushed += 1;
+            }
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while count.0.load(Ordering::SeqCst) < pushed {
+                assert!(Instant::now() < deadline, "burst {burst} got stuck");
+                std::thread::yield_now();
+            }
+        }
+        queue.close();
+        for worker in workers {
+            worker.join().unwrap();
+        }
+        assert_eq!(crate::lock(&queue.state).sleeping, 0);
+    }
+
+    /// Blocks until the test releases it (or gives up after 10 s).
+    struct GateProtocol(Mutex<std::sync::mpsc::Receiver<()>>);
+    impl Protocol for GateProtocol {
+        fn call(&self, _input: &[u8], _async_: bool) -> Vec<u8> {
+            let _ = crate::lock(&self.0).recv_timeout(Duration::from_secs(10));
+            b"[1]".to_vec()
+        }
+    }
+
+    #[test]
+    fn slow_job_does_not_hold_back_queued_ones() {
+        let ext = make_ext("slowjob", "Threads = 2\n");
+        register_echo(&ext, "ECHO");
+        let register_gate = |name: &str| {
+            let (open, gate) = std::sync::mpsc::channel();
+            crate::write(&ext.shared.protocols)
+                .insert(name.to_string(), Arc::new(GateProtocol(Mutex::new(gate))));
+            open
+        };
+        let (gate_a, gate_b) = (register_gate("A"), register_gate("B"));
+        // Occupy both workers, then queue one more slow job and fast ones
+        // behind it.
+        ext.call(b"1:A:x", 100);
+        ext.call(b"1:A:x", 100);
+        ext.call(b"1:B:x", 100);
+        let ids: Vec<Vec<u8>> = (0..40).map(|_| ext.call(b"2:ECHO:x", 100)).collect();
+        gate_a.send(()).unwrap();
+        gate_a.send(()).unwrap();
+        // B still blocks one worker; the other one must finish every fast job.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        for handle in &ids {
+            let id = String::from_utf8_lossy(&handle[4..handle.len() - 2]).into_owned();
+            loop {
+                let reply = ext.call(format!("4:{id}").as_bytes(), 100);
+                if reply == b"[1,[x]]" {
+                    break;
+                }
+                assert_eq!(reply, b"[3]");
+                assert!(Instant::now() < deadline, "job {id} stuck behind B");
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        }
+        gate_b.send(()).unwrap();
+        ext.stop();
     }
 
     fn register_echo(ext: &Ext, name: &str) {
@@ -1555,6 +1647,69 @@ mod tests {
             b"[1]"
         );
         assert_eq!(ext.call(b"0:CUSTOMLOG:to file", 100), b"[1]");
+        // The extension is always appended, as in the original.
+        let file = ext.info().log_path.join("custom.log.log");
+        assert!(std::fs::read_to_string(file).unwrap().contains("to file"));
+        assert!(ext.logger().path().to_string_lossy().ends_with(".log"));
+        ext.stop();
+    }
+
+    #[test]
+    fn failures_leave_their_reason_in_the_log() {
+        let ext = make_ext("reasons", "");
+        // Nothing listens on port 1, so a hand-made pool fails to connect.
+        let cfg = DbConfig {
+            ip: "127.0.0.1".into(),
+            port: 1,
+            username: "u".into(),
+            password: "secretpw".into(),
+            database: "d".into(),
+        };
+        let pool = Arc::new(DatabasePool::new(cfg, 1, Arc::new(AtomicUsize::new(64))));
+        crate::write(&ext.shared.pools).insert("DB".into(), pool);
+        let dir = ext.info().base_path.join("sql_custom");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("bad.ini"),
+            "[Default]\nVersion = 1\n[A]\nSQL1_1 = SELECT 1\nFoo = 1\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("ok.ini"),
+            "[Default]\nVersion = 1\n[A]\nSQL1_1 = SELECT 1\n",
+        )
+        .unwrap();
+        let add = "9:ADD_DATABASE_PROTOCOL:DB";
+        for (input, reply) in [
+            (format!("{add}:SQL:S"), "[1]"),
+            (format!("{add}:SQL_CUSTOM:C:ok.ini"), "[1]"),
+            (
+                format!("{add}:SQL_CUSTOM:X:bad.ini"),
+                "[0,\"Failed to Load Protocol\"]",
+            ),
+            (
+                "0:S:SELECT 42".into(),
+                "[0,\"Error MariaDBConnectorException Exception\"]",
+            ),
+            (
+                "0:C:Nope:1".into(),
+                "[0,\"Error No Custom Call Not Found\"]",
+            ),
+            ("0:C:A:1".into(), "[0,\"Error extDB3Exception Exception\"]"),
+        ] {
+            let got = ext.call(input.as_bytes(), 200);
+            assert_eq!(String::from_utf8_lossy(&got), reply, "{input}");
+        }
+        let log = std::fs::read_to_string(ext.logger().path()).unwrap();
+        for expected in [
+            "SQL_CUSTOM Config Error: Section: A Unknown Setting: Foo",
+            "SQL: Error MariaDBConnectorException: Input: SELECT 42",
+            "Error No Custom Call Not Found: Callname Nope",
+            "Number of Inputs Got 1 Expected 0",
+        ] {
+            assert!(log.contains(expected), "missing {expected:?} in:\n{log}");
+        }
+        assert!(!log.contains("secretpw"));
         ext.stop();
     }
 
@@ -1738,7 +1893,7 @@ mod tests {
         let ext = make_ext("dateadd", "");
         assert_eq!(
             ext.call(b"9:DATEADD:[2024,1,31,23,59,59]:[1,0,0,1]", 100),
-            b"[1,[2024,2,2,0,0,0]]"
+            b"[1,[2024,02,02,00,00,00]]"
         );
         ext.stop();
     }

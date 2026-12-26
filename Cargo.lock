@@ -237,12 +237,13 @@ dependencies = [
 
 [[package]]
 name = "extdb3-rs"
-version = "0.5.1"
+version = "0.5.2"
 dependencies = [
  "chrono",
  "libc",
  "md-5",
  "mysql",
+ "mysql_common",
  "windows-sys 0.59.0",
 ]
 
@@ -530,8 +531,6 @@ dependencies = [
 [[package]]
 name = "mysql"
 version = "28.0.4"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ca3de8a73b7c70f76dbcdd4b6abc9b53bbb6c4f7bd6c79d8e8a7ea2157c02487"
 dependencies = [
  "arc-swap",
  "bufstream",

@@ -2245,6 +2245,12 @@ impl<'a> HandshakeResponse<'a> {
         connect_attributes: Option<HashMap<String, String>>,
         max_packet_size: u32,
     ) -> Self {
+        // extDB-RS patch: the `mysql` crate always requests multi-statement
+        // support and has no option to turn it off. extDB3 never did, and
+        // with it an injected `1; DROP TABLE x` runs both statements.
+        // Stored procedures only need CLIENT_MULTI_RESULTS, which stays on.
+        capabilities.remove(CapabilityFlags::CLIENT_MULTI_STATEMENTS);
+
         let scramble_buf =
             if capabilities.contains(CapabilityFlags::CLIENT_PLUGIN_AUTH_LENENC_CLIENT_DATA) {
                 Either::Left(RawBytes::new(

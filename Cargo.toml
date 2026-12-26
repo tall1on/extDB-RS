@@ -1,6 +1,6 @@
 [package]
 name = "extdb3-rs"
-version = "0.5.1"
+version = "0.5.2"
 edition = "2021"
 description = "extDB-RS: pure-Rust drop-in rebuild of extDB3 (Arma extension)"
 license = "GPL-3.0-or-later"
@@ -23,14 +23,24 @@ test-app = []
 # framed stream buffers start at 8 KiB per connection instead of
 # upstream's 2 x 4 MiB preallocation retained for the connection lifetime
 # (and oversized buffers shrink back after use); column definitions no
-# longer copy their five name strings (only type/flags are ever read).
+# longer copy their five name strings (only type/flags are ever read);
+# connections never enable multi-statement queries (SQL injection).
+#
+# Vendored mysql with extDB-RS patches (see vendor/mysql): rows can be read
+# borrowed from their packet (`for_each_raw_row`), and packet buffers are
+# reused per thread instead of through one shared queue.
 [patch.crates-io]
+mysql = { path = "vendor/mysql" }
 mysql_common = { path = "vendor/mysql_common" }
 
 [dependencies]
 mysql = { version = "28", default-features = false, features = ["minimal-rust", "buffer-pool", "client_ed25519"] }
 md-5 = "0.10"
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+
+[dev-dependencies]
+# Tests of the patched stream (src/driver_tests.rs).
+mysql_common = { version = "0.37", default-features = false }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"

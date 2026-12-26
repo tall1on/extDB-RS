@@ -38,6 +38,12 @@ macro_rules! with_interrupt {
     };
 }
 
+/// extDB-RS patch: buffer size of an idle connection, and the most one read
+/// asks for until a result turns out to be larger.
+const SMALL_BUF: usize = 8 * 1024;
+/// extDB-RS patch: size of one read while a large result comes in.
+const LARGE_BUF: usize = 64 * 1024;
+
 /// Synchronous framed stream for MySql protocol.
 ///
 /// This type is a synchronous alternative to `tokio_codec::Framed`.
@@ -48,6 +54,9 @@ pub struct MySyncFramed<T> {
     out_buf: BytesMut,
     codec: PacketCodec,
     stream: T,
+    /// extDB-RS patch: a read filled the whole small buffer, so a large
+    /// result is coming in. Lasts until [`Self::end_of_result`].
+    large_reads: bool,
 }
 
 impl<T> MySyncFramed<T> {
@@ -60,10 +69,11 @@ impl<T> MySyncFramed<T> {
             // capacity per connection, retained for the connection's
             // whole lifetime. Start small instead; both buffers grow on
             // demand via `reserve` in the codec/read loop.
-            in_buf: BytesMut::with_capacity(8 * 1024),
-            out_buf: BytesMut::with_capacity(8 * 1024),
+            in_buf: BytesMut::with_capacity(SMALL_BUF),
+            out_buf: BytesMut::with_capacity(SMALL_BUF),
             codec: PacketCodec::default(),
             stream,
+            large_reads: false,
         }
     }
 
@@ -100,7 +110,33 @@ impl<T> MySyncFramed<T> {
             out_buf,
             codec,
             stream,
+            large_reads: false,
         }
+    }
+
+    /// extDB-RS patch: to be called after the last packet of a result. Goes
+    /// back to a small buffer if the result was large. Does nothing while
+    /// further packets (another result set) are already buffered.
+    pub fn end_of_result(&mut self) {
+        if self.large_reads && self.in_buf.is_empty() {
+            self.large_reads = false;
+            self.in_buf = BytesMut::with_capacity(SMALL_BUF);
+        }
+    }
+
+    /// extDB-RS patch: makes room for the next read. Moving a consumed
+    /// buffer back to its start needs no allocation, and a read of
+    /// `SMALL_BUF` or more skips the copy through the stream's own buffer.
+    fn reserve_for_read(&mut self) {
+        let len = self.in_buf.len();
+        let room = if self.large_reads {
+            LARGE_BUF.saturating_sub(len)
+        } else if len == 0 {
+            SMALL_BUF
+        } else {
+            0
+        };
+        self.in_buf.reserve(room.max(1));
     }
 }
 
@@ -110,6 +146,8 @@ where
 {
     /// Will write packets into the stream. Stream may not be flushed.
     pub fn write<U: Buf>(&mut self, item: &mut U) -> Result<(), PacketCodecError> {
+        // extDB-RS patch: covers results that ended without a terminator.
+        self.end_of_result();
         self.codec.encode(item, &mut self.out_buf)?;
         with_interrupt!(self.stream.write_all(&self.out_buf))?;
         self.out_buf.clear();
@@ -117,7 +155,7 @@ where
         // outgoing packet instead of retaining it for the connection's
         // whole lifetime (see `shrink_in_buf_if_oversized`).
         if self.out_buf.capacity() > 64 * 1024 {
-            self.out_buf = BytesMut::with_capacity(8 * 1024);
+            self.out_buf = BytesMut::with_capacity(SMALL_BUF);
         }
         Ok(())
     }
@@ -143,10 +181,11 @@ where
     /// this connection and upstream retains that capacity forever. Once
     /// a packet has been fully consumed (buffer drained), release spare
     /// capacity above 64 KiB. The check is two compares per packet; the
-    /// shrink itself is paid once per oversized packet.
+    /// shrink itself is paid once per oversized packet. During a large
+    /// result the buffer is kept, see `end_of_result`.
     fn shrink_in_buf_if_oversized(&mut self) {
-        if self.in_buf.is_empty() && self.in_buf.capacity() > 64 * 1024 {
-            self.in_buf = BytesMut::with_capacity(8 * 1024);
+        if !self.large_reads && self.in_buf.is_empty() && self.in_buf.capacity() > 64 * 1024 {
+            self.in_buf = BytesMut::with_capacity(SMALL_BUF);
         }
     }
 
@@ -180,13 +219,19 @@ where
                         return Ok(true);
                     }
                     false => unsafe {
-                        self.in_buf.reserve(1);
+                        self.reserve_for_read();
+                        let room = self.in_buf.chunk_mut().len();
                         match with_interrupt!(self.stream.read(&mut *slice_from_raw_parts_mut(
                             self.in_buf.chunk_mut().as_mut_ptr(),
                             self.in_buf.chunk_mut().len()
                         ))) {
                             Ok(0) => self.eof = true,
-                            Ok(x) => self.in_buf.advance_mut(x),
+                            Ok(x) => {
+                                self.in_buf.advance_mut(x);
+                                if x == room && x >= SMALL_BUF {
+                                    self.large_reads = true;
+                                }
+                            }
                             Err(err) => return Err(From::from(err)),
                         }
                     },

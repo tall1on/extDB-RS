@@ -10,21 +10,25 @@
 //! `SQL<n>_<m>` continuation lines joined with one space, one shared
 //! `OUTPUT` re-read per statement, positional OUTPUT options (numeric
 //! suffix parsed but ignored), `value_number` selecting the token while
-//! list position selects the placeholder.
+//! list position selects the placeholder. Known settings with an empty or
+//! unparsable value use their default (Boost `get` semantics). In text mode
+//! a call returns the rows of its last statement only; prepared calls
+//! return the rows of all statements.
 //!
 //! Deliberate fixes: single-pass `$CUSTOM_n$` expansion (no re-substitution
 //! injection), sane max-across-statements highest-input validation,
 //! `null`→SQL `NULL` / `time`→validated literal in text mode,
 //! `mysql_escape` no-op in prepared mode, strip mode 2 aborts in both modes.
 
-use super::Protocol;
+use super::{log_error, Protocol};
 use crate::beguid::parse_leading_i64;
 use crate::config::IniFile;
-use crate::db::{self, DbError, DbErrorKind};
+use crate::db::{self, DbError};
 use crate::format::{
-    append_custom_cell, push_u64, result_buffer, transform_input_cow, InputCow, RowWriter,
-    SqlOption, TransformError,
+    append_custom_cell, contains_any_byte, push_u64, result_buffer, transform_input_cow, InputCow,
+    RowWriter, SqlOption, TransformError,
 };
+use crate::logger::Logger;
 use crate::pool::{Checkout, DatabasePool};
 use crate::slowlog::SlowQueryLog;
 use crate::sqfparser;
@@ -56,12 +60,14 @@ pub struct Call {
 
 pub struct SqlCustomProtocol {
     pool: Arc<DatabasePool>,
+    logger: Arc<Logger>,
     calls: HashMap<String, Call>,
     /// Opt-in slow-query tracker (`[Log] Slow Query Log`); `None` = off,
     /// and statements are not timed at all.
     slow_log: Option<Arc<SlowQueryLog>>,
 }
 
+#[derive(Debug)]
 pub struct LoadedCustom {
     pub calls: HashMap<String, Call>,
     /// Total prepared statements (drives the per-connection stmt cache size).
@@ -90,7 +96,7 @@ fn parse_sub_token(
             opt.value_number = v as i32;
             Ok(())
         }
-        None => Err(format!("unknown option sub-token: {token}")),
+        None => Err(token.to_string()),
     }
 }
 
@@ -99,6 +105,7 @@ fn parse_sub_token(
 /// runtime — deliberate fix vs the original failing init). Difference:
 /// INPUT entries are kept only when `value_number > 0` (the number selects
 /// the token); OUTPUT entries are positional and always kept.
+/// Errors read `<unknown option> in <whole entry>`.
 fn parse_options(s: &str, positional: bool) -> Result<Vec<SqlOption>, String> {
     let names: &[(&str, OptSetter)] = &[
         ("beguid", |o| o.beguid_convert = true),
@@ -123,7 +130,8 @@ fn parse_options(s: &str, positional: bool) -> Result<Vec<SqlOption>, String> {
         let token = token.trim();
         let mut opt = SqlOption::default();
         for sub in token.split('-') {
-            parse_sub_token(sub.trim(), &mut opt, names)?;
+            parse_sub_token(sub.trim(), &mut opt, names)
+                .map_err(|unknown| format!("{unknown} in {token}"))?;
         }
         if positional || opt.value_number > 0 {
             out.push(opt);
@@ -132,33 +140,20 @@ fn parse_options(s: &str, positional: bool) -> Result<Vec<SqlOption>, String> {
     Ok(out)
 }
 
-/// Load a `sql_custom/*.ini` file. `None` = init failure
-/// (`[0,"Failed to Load Protocol"]` at the dispatcher).
-pub fn load_config(ini: &IniFile) -> Option<LoadedCustom> {
+/// Load a `sql_custom/*.ini` file. `Err` = init failure
+/// (`[0,"Failed to Load Protocol"]` at the dispatcher) with every reason
+/// found, worded as in the original's log.
+pub fn load_config(ini: &IniFile) -> Result<LoadedCustom, Vec<String>> {
     if !ini.has_section("Default") {
-        return None;
+        return Err(vec!["No such node (Default)".to_string()]);
     }
     let mut ini = ini.clone();
-    let mut status = true;
+    let mut errors: Vec<String> = Vec::new();
 
     let def_strip = ini.get_string("Default", "Strip Chars", "");
-    let def_strip_mode = match ini.get_i64_strict("Default", "Strip Chars Mode", 0) {
-        Ok(v) => v as i32,
-        Err(_) => return None,
-    };
-    let def_retrys_raw = match ini.get_i64_strict("Default", "Number of Retrys", 1) {
-        Ok(v) => v,
-        Err(_) => return None,
-    };
-    let def_retrys = if def_retrys_raw <= 0 {
-        0
-    } else {
-        def_retrys_raw
-    } as i32;
-    let def_sqf = match ini.get_bool_strict("Default", "Input SQF Parser", false) {
-        Ok(v) => v,
-        Err(_) => return None,
-    };
+    let def_strip_mode = parse_i32(ini.get("Default", "Strip Chars Mode"), 0);
+    let def_retrys = parse_i32(ini.get("Default", "Number of Retrys"), 1).max(0);
+    let def_sqf = parse_bool(ini.get("Default", "Input SQF Parser"), false);
 
     for key in [
         "Strip Chars",
@@ -169,8 +164,8 @@ pub fn load_config(ini: &IniFile) -> Option<LoadedCustom> {
     ] {
         ini.take("Default", key);
     }
-    if !ini.remaining_keys("Default").is_empty() {
-        status = false;
+    for key in ini.remaining_keys("Default") {
+        errors.push(format!("Section Default Unknown Setting: {key}"));
     }
 
     let section_names = ini.section_names();
@@ -222,25 +217,19 @@ pub fn load_config(ini: &IniFile) -> Option<LoadedCustom> {
                 .unwrap_or_default();
             let output_str = ini.get(section, "OUTPUT").unwrap_or("").to_string();
 
-            let input_options = match parse_options(&inputs_str, false) {
-                Ok(v) => v,
-                Err(_) => {
-                    status = false;
-                    Vec::new()
-                }
-            };
+            let input_options = parse_options(&inputs_str, false).unwrap_or_else(|e| {
+                errors.push(format!("Section: {section} Unknown INPUT Option: {e}"));
+                Vec::new()
+            });
             for o in &input_options {
                 if o.value_number > call.highest_input_value {
                     call.highest_input_value = o.value_number;
                 }
             }
-            let output_options = match parse_options(&output_str, true) {
-                Ok(v) => v,
-                Err(_) => {
-                    status = false;
-                    Vec::new()
-                }
-            };
+            let output_options = parse_options(&output_str, true).unwrap_or_else(|e| {
+                errors.push(format!("Section: {section} Unknown OUTPUT Option: {e}"));
+                Vec::new()
+            });
             call.sql.push(StatementDef {
                 sql,
                 input_options,
@@ -250,57 +239,19 @@ pub fn load_config(ini: &IniFile) -> Option<LoadedCustom> {
         }
         ini.take(section, "OUTPUT");
 
-        call.prepared = get_bool_or(&ini, section, "Prepared Statement", true, &mut status);
-        ini.take(section, "Prepared Statement");
-        call.return_insert_id = get_bool_or(&ini, section, "Return InsertID", false, &mut status);
-        ini.take(section, "Return InsertID");
-        call.return_insert_id_string =
-            get_bool_or(&ini, section, "Return InsertID String", false, &mut status);
-        ini.take(section, "Return InsertID String");
+        let mut take = |key: &str| ini.take(section, key);
+        call.prepared = parse_bool(take("Prepared Statement").as_deref(), true);
+        call.return_insert_id = parse_bool(take("Return InsertID").as_deref(), false);
+        call.return_insert_id_string = parse_bool(take("Return InsertID String").as_deref(), false);
+        if let Some(chars) = take("Strip Chars") {
+            call.strip_chars = chars.into_bytes();
+        }
+        call.strip_chars_mode = parse_i32(take("Strip Chars Mode").as_deref(), def_strip_mode);
+        call.input_sqf_parser = parse_bool(take("Input SQF Parser").as_deref(), def_sqf);
+        call.num_of_retrys = parse_i32(take("Number of Retrys").as_deref(), def_retrys).max(0);
 
-        call.strip_chars = ini
-            .take(section, "Strip Chars")
-            .unwrap_or_else(|| def_strip.clone())
-            .into_bytes();
-        call.strip_chars_mode = match ini.take(section, "Strip Chars Mode") {
-            Some(v) => match v.trim().parse::<i32>() {
-                Ok(n) => n,
-                Err(_) => {
-                    status = false;
-                    def_strip_mode
-                }
-            },
-            None => def_strip_mode,
-        };
-        call.input_sqf_parser = match ini.take(section, "Input SQF Parser") {
-            Some(v) => match crate::config::parse_bool_lenient(&v) {
-                Some(b) => b,
-                None => {
-                    status = false;
-                    def_sqf
-                }
-            },
-            None => def_sqf,
-        };
-        call.num_of_retrys = match ini.take(section, "Number of Retrys") {
-            Some(v) => match v.trim().parse::<i32>() {
-                Ok(n) => {
-                    if n < 0 {
-                        0
-                    } else {
-                        n
-                    }
-                }
-                Err(_) => {
-                    status = false;
-                    def_retrys
-                }
-            },
-            None => def_retrys,
-        };
-
-        if !ini.remaining_keys(section).is_empty() {
-            status = false;
+        for key in ini.remaining_keys(section) {
+            errors.push(format!("Section: {section} Unknown Setting: {key}"));
         }
         if call.prepared {
             prepared_count += call.sql.len();
@@ -308,30 +259,37 @@ pub fn load_config(ini: &IniFile) -> Option<LoadedCustom> {
         calls.insert(section.clone(), call);
     }
 
-    if status {
-        Some(LoadedCustom {
+    if errors.is_empty() {
+        Ok(LoadedCustom {
             calls,
             prepared_count,
         })
     } else {
-        None
+        Err(errors)
     }
 }
 
-fn get_bool_or(ini: &IniFile, section: &str, key: &str, default: bool, status: &mut bool) -> bool {
-    match ini.get_bool_strict(section, key, default) {
-        Ok(v) => v,
-        Err(_) => {
-            *status = false;
-            default
-        }
-    }
+/// `default` when the setting is absent, empty or not a number.
+fn parse_i32(value: Option<&str>, default: i32) -> i32 {
+    value.and_then(|v| v.trim().parse().ok()).unwrap_or(default)
+}
+
+/// `default` when the setting is absent, empty or not a bool.
+fn parse_bool(value: Option<&str>, default: bool) -> bool {
+    value
+        .and_then(crate::config::parse_bool_lenient)
+        .unwrap_or(default)
 }
 
 impl SqlCustomProtocol {
-    pub fn new(pool: Arc<DatabasePool>, loaded: LoadedCustom) -> SqlCustomProtocol {
+    pub fn new(
+        pool: Arc<DatabasePool>,
+        logger: Arc<Logger>,
+        loaded: LoadedCustom,
+    ) -> SqlCustomProtocol {
         SqlCustomProtocol {
             pool,
+            logger,
             calls: loaded.calls,
             slow_log: None,
         }
@@ -358,6 +316,22 @@ enum AttemptError {
     Fatal(&'static [u8]),
     /// Retryable DB error (attempts loop re-checks out a connection).
     Retryable(DbError),
+    /// A pooled connection turned out to be dead on the call's first
+    /// statement, so no earlier statement of the call has run yet.
+    DeadConnection(DbError),
+}
+
+/// Discard the connection where `error` requires it, and classify it.
+fn statement_failed(error: DbError, stmt_idx: usize, checkout: &mut Checkout) -> AttemptError {
+    if error.lost {
+        checkout.mark_lost();
+        if stmt_idx == 0 && checkout.is_reused() {
+            return AttemptError::DeadConnection(error);
+        }
+    } else if error.discard {
+        checkout.mark_bad();
+    }
+    AttemptError::Retryable(error)
 }
 
 fn substitute_single_pass<T: AsRef<[u8]>>(sql: &str, transformed: &[T]) -> String {
@@ -428,98 +402,99 @@ fn token_for<'t>(tokens: &'t [Cow<'_, [u8]>], opt: &SqlOption) -> Result<&'t [u8
         })
 }
 
-/// Shared input-transform error mapping for both execution modes. The
-/// prepared path discards the connection on ext errors (original reset the
-/// session); the text path does not — preserved via `prepared`.
-fn transform_token<'a>(
-    token: &'a [u8],
-    opt: &SqlOption,
-    call: &Call,
-    prepared: bool,
-) -> Result<InputCow<'a>, AttemptError> {
-    match transform_input_cow(
-        token,
-        opt,
-        &call.strip_chars,
-        call.strip_chars_mode,
-        prepared,
-    ) {
-        Ok(v) => Ok(v),
-        Err(TransformError::StripFound) => {
-            Err(AttemptError::Fatal(b"[0,\"Error Strip Char Found\"]"))
-        }
-        Err(TransformError::Ext(msg)) => Err(AttemptError::Retryable(DbError {
-            kind: DbErrorKind::Ext,
-            message: msg,
-            discard: prepared,
-        })),
-    }
-}
-
 impl SqlCustomProtocol {
+    /// Shared input-transform error mapping for both execution modes. The
+    /// prepared path discards the connection on ext errors (original reset
+    /// the session); the text path does not — preserved via `prepared`.
+    fn transform_token<'a>(
+        &self,
+        token: &'a [u8],
+        opt: &SqlOption,
+        call: &Call,
+        prepared: bool,
+        input: &[u8],
+    ) -> Result<InputCow<'a>, AttemptError> {
+        // Strip modes 1 (log) and 2 (log + error) report what they caught.
+        if opt.strip
+            && matches!(call.strip_chars_mode, 1 | 2)
+            && contains_any_byte(token, &call.strip_chars)
+        {
+            self.logger.info(&format!(
+                "extDB3: SQL_CUSTOM: Error Bad Char Detected: Input: {} Token: {}",
+                String::from_utf8_lossy(input),
+                String::from_utf8_lossy(token)
+            ));
+        }
+        transform_input_cow(
+            token,
+            opt,
+            &call.strip_chars,
+            call.strip_chars_mode,
+            prepared,
+        )
+        .map_err(|e| match e {
+            TransformError::StripFound => AttemptError::Fatal(b"[0,\"Error Strip Char Found\"]"),
+            TransformError::Ext(message) => AttemptError::Retryable(DbError {
+                discard: prepared,
+                ..DbError::ext(message)
+            }),
+        })
+    }
+
     fn run_text_attempt(
         &self,
         call_name: &str,
         call: &Call,
+        input: &[u8],
         tokens: &[Cow<'_, [u8]>],
         checkout: &mut Checkout,
     ) -> Result<Vec<u8>, AttemptError> {
         let mut out = result_buffer();
+        let rows_start = out.len();
         let mut insert_id: u64 = 0;
         let mut scratch: Vec<u8> = Vec::new();
-        {
+        for (stmt_idx, stmt) in call.sql.iter().enumerate() {
+            // Only the last statement's rows are returned (original).
+            out.truncate(rows_start);
             let mut writer = RowWriter::new(&mut out);
-            for (stmt_idx, stmt) in call.sql.iter().enumerate() {
-                // Transform each input option (list order = placeholder order).
-                let mut transformed = Vec::with_capacity(stmt.input_options.len());
-                for opt in &stmt.input_options {
-                    let token = token_for(tokens, opt)?;
-                    match transform_token(token, opt, call, false)? {
-                        InputCow::Text(b) => transformed.push(b),
-                        // Text mode never yields non-Text by construction.
-                        _ => {
-                            return Err(AttemptError::Fatal(
-                                b"[0,\"Error extDB3Exception Exception\"]",
-                            ))
-                        }
+            // Transform each input option (list order = placeholder order).
+            let mut transformed = Vec::with_capacity(stmt.input_options.len());
+            for opt in &stmt.input_options {
+                let token = token_for(tokens, opt)?;
+                match self.transform_token(token, opt, call, false, input)? {
+                    InputCow::Text(b) => transformed.push(b),
+                    // Text mode never yields non-Text by construction.
+                    _ => {
+                        return Err(AttemptError::Fatal(
+                            b"[0,\"Error extDB3Exception Exception\"]",
+                        ))
                     }
                 }
-                let substituted;
-                let sql = if transformed.is_empty() {
-                    stmt.sql.as_str()
-                } else {
-                    substituted = substitute_single_pass(&stmt.sql, &transformed);
-                    &substituted
-                };
-                // Slow-log timing covers the DB execution only (checkout
-                // excluded); the label uses the ini template, never the
-                // substituted values.
-                let slow_start = self.slow_log.as_ref().map(|_| Instant::now());
-                let result = db::text_query(checkout.conn(), sql, |cols, row| {
-                    format_row(
-                        &mut writer,
-                        cols,
-                        row,
-                        &stmt.output_options,
-                        call,
-                        &mut scratch,
-                    )
+            }
+            let substituted;
+            let sql = if transformed.is_empty() {
+                stmt.sql.as_str()
+            } else {
+                substituted = substitute_single_pass(&stmt.sql, &transformed);
+                &substituted
+            };
+            // Slow-log timing covers the DB execution only (checkout
+            // excluded); the label uses the ini template, never the
+            // substituted values.
+            let slow_start = self.slow_log.as_ref().map(|_| Instant::now());
+            let result = db::text_query(checkout.conn(), sql, |row| {
+                format_row(&mut writer, row, &stmt.output_options, call, &mut scratch)
+            });
+            if let (Some(slow), Some(start)) = (&self.slow_log, &slow_start) {
+                let n = stmt_idx + 1;
+                slow.record(start.elapsed(), || {
+                    format!("SQL_CUSTOM {call_name}#{n} (text): {}", stmt.sql)
                 });
-                if let (Some(slow), Some(start)) = (&self.slow_log, &slow_start) {
-                    let n = stmt_idx + 1;
-                    slow.record(start.elapsed(), || {
-                        format!("SQL_CUSTOM {call_name}#{n} (text): {}", stmt.sql)
-                    });
-                }
-                match result {
-                    Ok(id) => insert_id = id,
-                    Err(e) => {
-                        if e.discard {
-                            checkout.mark_bad();
-                        }
-                        return Err(AttemptError::Retryable(e));
-                    }
-                }
+            }
+            match result {
+                // A SELECT leaves the id of an earlier INSERT in place.
+                Ok(id) => insert_id = id.unwrap_or(insert_id),
+                Err(e) => return Err(statement_failed(e, stmt_idx, checkout)),
             }
         }
         Ok(finish_result(out, call, insert_id))
@@ -529,6 +504,7 @@ impl SqlCustomProtocol {
         &self,
         call_name: &str,
         call: &Call,
+        input: &[u8],
         tokens: &[Cow<'_, [u8]>],
         checkout: &mut Checkout,
     ) -> Result<Vec<u8>, AttemptError> {
@@ -541,7 +517,7 @@ impl SqlCustomProtocol {
                 let mut params: Vec<mysql::Value> = Vec::with_capacity(stmt.input_options.len());
                 for opt in &stmt.input_options {
                     let token = token_for(tokens, opt)?;
-                    match transform_token(token, opt, call, true)? {
+                    match self.transform_token(token, opt, call, true, input)? {
                         InputCow::Text(b) => params.push(mysql::Value::Bytes(b.into_owned())),
                         InputCow::Null => params.push(mysql::Value::NULL),
                         InputCow::DateTime(y, mo, d, h, mi, se) => {
@@ -551,15 +527,8 @@ impl SqlCustomProtocol {
                 }
                 // See run_text_attempt: DB execution only, template label.
                 let slow_start = self.slow_log.as_ref().map(|_| Instant::now());
-                let result = db::prep_execute(checkout.conn(), &stmt.sql, params, |cols, row| {
-                    format_row(
-                        &mut writer,
-                        cols,
-                        row,
-                        &stmt.output_options,
-                        call,
-                        &mut scratch,
-                    )
+                let result = db::prep_execute(checkout.conn(), &stmt.sql, params, |row| {
+                    format_row(&mut writer, row, &stmt.output_options, call, &mut scratch)
                 });
                 if let (Some(slow), Some(start)) = (&self.slow_log, &slow_start) {
                     let n = stmt_idx + 1;
@@ -568,13 +537,9 @@ impl SqlCustomProtocol {
                     });
                 }
                 match result {
-                    Ok(id) => insert_id = id,
-                    Err(e) => {
-                        if e.discard {
-                            checkout.mark_bad();
-                        }
-                        return Err(AttemptError::Retryable(e));
-                    }
+                    // A SELECT leaves the id of an earlier INSERT in place.
+                    Ok(id) => insert_id = id.unwrap_or(insert_id),
+                    Err(e) => return Err(statement_failed(e, stmt_idx, checkout)),
                 }
             }
         }
@@ -584,22 +549,21 @@ impl SqlCustomProtocol {
 
 fn format_row(
     writer: &mut RowWriter<'_>,
-    cols: &[crate::db::ColumnType],
-    row: &mysql::Row,
+    row: mysql::RawRow<'_>,
     output_options: &[SqlOption],
     call: &Call,
     scratch: &mut Vec<u8>,
-) -> Result<(), DbError> {
+) -> Result<(), db::RowError> {
     writer.begin_row();
-    for (i, &col) in cols.iter().enumerate().take(row.len()) {
+    for (i, cell) in row.enumerate() {
+        let (col, cell) = cell?;
         let opt = output_options.get(i).copied().unwrap_or_default();
-        let value = row.as_ref(i).unwrap_or(&db::NULL_VALUE);
         let mut cell_result: Result<(), DbError> = Ok(());
         writer.field_with(|out| {
             cell_result = append_custom_cell(
                 out,
                 col,
-                value,
+                cell,
                 &opt,
                 &call.strip_chars,
                 call.strip_chars_mode,
@@ -658,7 +622,16 @@ impl Protocol for SqlCustomProtocol {
         let call = self.calls.get(call_name.as_ref());
         let call = match call {
             Some(c) => c,
-            None => return b"[0,\"Error No Custom Call Not Found\"]".to_vec(),
+            None => {
+                self.logger.info(&format!(
+                    "extDB3: SQL_CUSTOM: Error No Custom Call Not Found: Input String {}",
+                    String::from_utf8_lossy(input)
+                ));
+                self.logger.info(&format!(
+                    "extDB3: SQL_CUSTOM: Error No Custom Call Not Found: Callname {call_name}"
+                ));
+                return b"[0,\"Error No Custom Call Not Found\"]".to_vec();
+            }
         };
 
         // Colon mode borrows token slices from `input` (zero-copy); SQF
@@ -676,42 +649,58 @@ impl Protocol for SqlCustomProtocol {
             input.split(|b| *b == b':').map(Cow::Borrowed).collect()
         };
 
-        if tokens.is_empty() || (tokens.len() - 1) as i32 != call.highest_input_value {
-            return b"[0,\"Error extDB3Exception Exception\"]".to_vec();
+        let given = tokens.len().saturating_sub(1);
+        if tokens.is_empty() || given as i32 != call.highest_input_value {
+            let e = DbError::ext(format!(
+                "Config Invalid Number Number of Inputs Got {given} Expected {}",
+                call.highest_input_value
+            ));
+            log_error(&self.logger, &e, input);
+            return e.error_string().to_vec();
         }
 
-        let attempts = (call.num_of_retrys.max(0) as usize) + 1;
-        let mut last_error: Option<DbError> = None;
-        for _attempt in 0..attempts {
+        let mut attempts_left = (call.num_of_retrys.max(0) as usize) + 1;
+        let mut reconnected = false;
+        loop {
             let mut checkout = match self.pool.checkout(!async_) {
                 Ok(c) => c,
-                Err(e) => return e.error_string().to_vec(),
+                Err(e) => {
+                    log_error(&self.logger, &e, input);
+                    return e.error_string().to_vec();
+                }
             };
             let outcome = if call.prepared {
-                self.run_prepared_attempt(&call_name, call, &tokens, &mut checkout)
+                self.run_prepared_attempt(&call_name, call, input, &tokens, &mut checkout)
             } else {
-                self.run_text_attempt(&call_name, call, &tokens, &mut checkout)
+                self.run_text_attempt(&call_name, call, input, &tokens, &mut checkout)
             };
-            // Checkout drops here: returns conn unless marked bad.
-            match outcome {
+            // Checkout drops at the end of the iteration: returns the conn
+            // unless marked bad or lost.
+            let error = match outcome {
                 Ok(bytes) => return bytes,
                 Err(AttemptError::Fatal(s)) => return s.to_vec(),
-                Err(AttemptError::Retryable(e)) => {
-                    last_error = Some(e);
+                // Replacing a dead pooled connection is not a retry of the
+                // call: repeat once even with `Number of Retrys = 0`.
+                Err(AttemptError::DeadConnection(_)) if !reconnected => {
+                    reconnected = true;
+                    continue;
                 }
+                Err(AttemptError::DeadConnection(e) | AttemptError::Retryable(e)) => e,
+            };
+            log_error(&self.logger, &error, input);
+            attempts_left -= 1;
+            if attempts_left == 0 {
+                self.logger.info("extDB3: SQL: Error Max Retrys Reached");
+                return error.error_string().to_vec();
             }
-        }
-        match last_error {
-            Some(e) => e.error_string().to_vec(),
-            None => b"[0,\"Error extDB3Exception Exception\"]".to_vec(),
         }
     }
 }
 
 /// Load from a file path (creates `LoadedCustom`), used by the dispatcher
 /// during protocol registration.
-pub fn load_from_path(path: &Path) -> Option<LoadedCustom> {
-    let ini = crate::config::load_file(path).ok()?;
+pub fn load_from_path(path: &Path) -> Result<LoadedCustom, Vec<String>> {
+    let ini = crate::config::load_file(path).map_err(|e| vec![e])?;
     load_config(&ini)
 }
 
@@ -770,27 +759,61 @@ Return InsertID = true
     fn loader_unknown_keys_fail() {
         let bad_default = SAMPLE.replace("Strip Chars Mode = 1", "Bogus Key = 1");
         let ini = IniFile::parse(&bad_default).unwrap();
-        assert!(load_config(&ini).is_none());
+        assert_eq!(
+            load_config(&ini).unwrap_err(),
+            ["Section Default Unknown Setting: Bogus Key"]
+        );
         let bad_call = SAMPLE.replacen(
             "OUTPUT = string-2,null-3",
             "OUTPUT = string-2,null-3\nBogus = x",
             1,
         );
         let ini = IniFile::parse(&bad_call).unwrap();
-        assert!(load_config(&ini).is_none());
+        assert_eq!(
+            load_config(&ini).unwrap_err(),
+            ["Section: GetMoney Unknown Setting: Bogus"]
+        );
+    }
+
+    #[test]
+    fn loader_empty_or_odd_values_use_defaults() {
+        let text = "\
+[Default]
+Version = 1
+Strip Chars =
+Strip Chars Mode =
+Number of Retrys = many
+Input SQF Parser = maybe
+
+[Call]
+SQL1_1 = SELECT 1
+Prepared Statement =
+Return InsertID = no
+Return InsertID String = yes
+Strip Chars Mode = x
+Number of Retrys = -3
+";
+        let loaded = load_config(&IniFile::parse(text).unwrap()).expect("must load");
+        let call = &loaded.calls["Call"];
+        assert!(call.prepared);
+        assert!(!call.return_insert_id && !call.return_insert_id_string);
+        assert!(!call.input_sqf_parser);
+        assert_eq!((call.strip_chars_mode, call.num_of_retrys), (0, 0));
     }
 
     #[test]
     fn loader_missing_default_fails() {
         let ini = IniFile::parse("[Foo]\nSQL1_1 = SELECT 1\n").unwrap();
-        assert!(load_config(&ini).is_none());
+        assert!(load_config(&ini).is_err());
     }
 
     #[test]
     fn loader_unknown_option_fails() {
         let bad = SAMPLE.replace("string-1", "frobnicate-1");
         let ini = IniFile::parse(&bad).unwrap();
-        assert!(load_config(&ini).is_none());
+        assert!(load_config(&ini).unwrap_err().contains(
+            &"Section: GetMoney Unknown INPUT Option: frobnicate in frobnicate-1".into()
+        ));
     }
 
     #[test]
@@ -798,7 +821,7 @@ Return InsertID = true
         // Deliberate fix: recognised in OUTPUT instead of failing init.
         let ok = SAMPLE.replace("OUTPUT = string-2,null-3", "OUTPUT = time-1,mysql_escape-2");
         let ini = IniFile::parse(&ok).unwrap();
-        assert!(load_config(&ini).is_some());
+        assert!(load_config(&ini).is_ok());
     }
 
     #[test]

@@ -95,17 +95,6 @@ impl IniFile {
             .and_then(|v| v.trim().parse::<i64>().ok())
     }
 
-    /// Strict integer read with default; present-but-unparsable is an error.
-    pub fn get_i64_strict(&self, section: &str, key: &str, default: i64) -> Result<i64, String> {
-        match self.get(section, key) {
-            None => Ok(default),
-            Some(v) => v
-                .trim()
-                .parse::<i64>()
-                .map_err(|_| format!("invalid integer for {section}.{key}: {v:?}")),
-        }
-    }
-
     /// Lenient bool read: missing/unparsable -> default.
     pub fn get_bool(&self, section: &str, key: &str, default: bool) -> bool {
         match self.get(section, key) {
@@ -179,13 +168,29 @@ pub struct DiscoveredConfig {
     pub path: PathBuf,
     /// Directory used as `ext_info.path` (config file's parent).
     pub base_path: PathBuf,
-    /// True when found via the legacy parent-directory search.
+    /// True when found by searching for a renamed ini (never renamed again).
     pub found_via_search: bool,
 }
 
-/// Config discovery: (1) `<lib_dir>/extdb3-conf.ini`;
-/// (2) one level up, filenames starting `extdb3-conf` ending `.ini`
-/// (deterministic sorted pick — sane fix vs arbitrary directory order).
+/// First (sorted) `extdb3-conf*.ini` in `dir`.
+fn find_renamed(dir: &Path) -> Option<PathBuf> {
+    fs::read_dir(dir)
+        .ok()?
+        .flatten()
+        .filter(|entry| {
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+            name.starts_with("extdb3-conf") && name.ends_with(".ini")
+        })
+        .map(|entry| entry.path())
+        .filter(|path| path.is_file())
+        .min()
+}
+
+/// Config discovery: (1) `<lib_dir>/extdb3-conf.ini`; (2) a renamed
+/// `extdb3-conf*.ini` next to the library — where [`randomize`] leaves it,
+/// so this is what every start after the first one finds; (3) the same one
+/// level up. Sorted pick, vs the original's arbitrary directory order.
 pub fn discover(lib_dir: &Path) -> Option<DiscoveredConfig> {
     let direct = lib_dir.join("extdb3-conf.ini");
     if direct.is_file() {
@@ -195,29 +200,13 @@ pub fn discover(lib_dir: &Path) -> Option<DiscoveredConfig> {
             found_via_search: false,
         });
     }
-    let parent = lib_dir.parent()?;
-    if parent.as_os_str().is_empty() {
-        return None;
-    }
-    let mut candidates: Vec<PathBuf> = Vec::new();
-    if let Ok(entries) = fs::read_dir(parent) {
-        for entry in entries.flatten() {
-            let path = entry.path();
-            if !path.is_file() {
-                continue;
-            }
-            let name = entry.file_name();
-            let name = name.to_string_lossy();
-            if name.starts_with("extdb3-conf") && name.ends_with(".ini") {
-                candidates.push(path);
-            }
-        }
-    }
-    candidates.sort();
-    candidates.into_iter().next().map(|path| DiscoveredConfig {
-        path,
-        base_path: parent.to_path_buf(),
-        found_via_search: true,
+    let parent = lib_dir.parent().filter(|p| !p.as_os_str().is_empty());
+    std::iter::once(lib_dir).chain(parent).find_map(|dir| {
+        find_renamed(dir).map(|path| DiscoveredConfig {
+            path,
+            base_path: dir.to_path_buf(),
+            found_via_search: true,
+        })
     })
 }
 
@@ -302,8 +291,6 @@ mod tests {
             IniFile::parse("[Main]\nThreads = 4\nBad = xyz\nFlag = true\nPort = 3306\n").unwrap();
         assert_eq!(ini.get_i64("Main", "Threads"), Some(4));
         assert_eq!(ini.get_i64("Main", "Bad"), None);
-        assert!(ini.get_i64_strict("Main", "Bad", 0).is_err());
-        assert_eq!(ini.get_i64_strict("Main", "Missing", 7), Ok(7));
         assert!(ini.get_bool("Main", "Flag", false));
         assert!(!ini.get_bool("Main", "Missing", false));
         assert!(ini.get_bool_strict("Main", "Bad", false).is_err());
@@ -339,6 +326,24 @@ mod tests {
         let found = discover(&lib).expect("direct");
         assert!(!found.found_via_search);
         assert_eq!(found.base_path, lib);
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn randomized_config_is_found_on_next_start() {
+        let base = temp_subdir("randrestart");
+        let lib = base.join("lib");
+        fs::create_dir_all(&lib).unwrap();
+        fs::write(lib.join("extdb3-conf.ini"), "[Main]\nVersion = 1\n").unwrap();
+        // First start: found directly, then renamed in place.
+        let first = discover(&lib).expect("first start");
+        assert!(!first.found_via_search);
+        let renamed = randomize(&first.path).unwrap();
+        // Second start: found next to the library, same base directory.
+        let second = discover(&lib).expect("second start");
+        assert_eq!(second.path, renamed);
+        assert_eq!(second.base_path, lib);
+        assert!(second.found_via_search, "must not be renamed again");
         let _ = fs::remove_dir_all(&base);
     }
 

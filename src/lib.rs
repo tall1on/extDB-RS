@@ -4,9 +4,10 @@
  * See LICENSE and NOTICE in the repository root. */
 //! extDB-RS: pure-Rust drop-in rebuild of extDB3 (Arma extension).
 //!
-//! The only exported symbol is `RVExtension(char *output, int outputSize,
-//! const char *function)` (`__stdcall` on Windows is a no-op distinction
-//! on x86_64). Initialization is lazy (first call) — no work happens
+//! Exported symbols, as extDB3 1.033: `RVExtension(char *output, int
+//! outputSize, const char *function)`, `RVExtensionVersion` and
+//! `RVExtensionArgs` (`__stdcall` on Windows is a no-op distinction on
+//! x86_64). Initialization is lazy (first call) — no work happens
 //! under the Windows loader lock beyond storing the module handle in
 //! `DllMain`. Panics are caught at this boundary and turned into the
 //! extDB3Exception error string; output writes are clamped to
@@ -92,15 +93,29 @@ mod ffi_windows {
                 MODULE_HANDLE.store(hinst as usize, Ordering::SeqCst);
             }
             DLL_PROCESS_DETACH => {
-                // Nothing to do: worker threads belong to the process,
-                // which is exiting; joining here would deadlock under the
-                // loader lock (see above). No global flag is consulted.
+                // Worker threads belong to the process, which is exiting;
+                // joining here would deadlock under the loader lock (see
+                // above). Only write out logs buffered by Log.Flush=false
+                // (never blocks).
+                crate::logger::flush_buffered();
             }
             _ => {}
         }
         1 // TRUE
     }
 }
+
+/// Linux counterpart of the `DLL_PROCESS_DETACH` flush: runs at process
+/// exit and on `dlclose`.
+#[cfg(target_os = "linux")]
+#[used]
+#[link_section = ".fini_array"]
+static FLUSH_ON_UNLOAD: extern "C" fn() = {
+    extern "C" fn flush() {
+        crate::logger::flush_buffered();
+    }
+    flush
+};
 
 fn module_path() -> PathBuf {
     #[cfg(windows)]
@@ -174,9 +189,11 @@ fn write_output(output: *mut c_char, output_size: c_int, bytes: &[u8]) {
         return;
     }
     let limit = (output_size - 1) as usize;
-    // C-string semantics: stop at the first NUL.
-    let payload_len = bytes.iter().position(|b| *b == 0).unwrap_or(bytes.len());
-    let n = payload_len.min(limit);
+    let bytes = &bytes[..bytes.len().min(limit)];
+    // C-string semantics: stop at the first NUL. This runs on the Arma
+    // thread for every reply; the std search checks a word at a time.
+    let bytes = CStr::from_bytes_until_nul(bytes).map_or(bytes, CStr::to_bytes);
+    let n = bytes.len();
     unsafe {
         std::ptr::copy_nonoverlapping(bytes.as_ptr(), output as *mut u8, n);
         *output.add(n) = 0;
@@ -207,4 +224,80 @@ pub extern "C" fn RVExtension(output: *mut c_char, output_size: c_int, function:
     }))
     .unwrap_or_else(|_| b"[0,\"Error extDB3Exception Exception\"]".to_vec());
     write_output(output, output_size, &result);
+}
+
+/// Called once by Arma when it loads the extension; the text only goes to
+/// the server's RPT log. Kept below the 32 bytes older engines pass.
+#[no_mangle]
+pub extern "C" fn RVExtensionVersion(output: *mut c_char, output_size: c_int) {
+    const VERSION: &str = concat!("extDB3 v1033 (extDB-RS ", env!("CARGO_PKG_VERSION"), ")");
+    write_output(output, output_size, VERSION.as_bytes());
+}
+
+/// `callExtension` with an argument array: exported but not supported,
+/// exactly as in extDB3 1.033.
+#[no_mangle]
+pub extern "C" fn RVExtensionArgs(
+    output: *mut c_char,
+    output_size: c_int,
+    _function: *const c_char,
+    _argv: *const *const c_char,
+    _argc: c_int,
+) -> c_int {
+    write_output(output, output_size, b"not supported");
+    0
+}
+
+#[cfg(test)]
+mod driver_tests;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn version_and_args_exports() {
+        let mut buf = [0x7f as c_char; 32];
+        RVExtensionVersion(buf.as_mut_ptr(), buf.len() as c_int);
+        let text = unsafe { CStr::from_ptr(buf.as_ptr()) }.to_str().unwrap();
+        assert!(text.starts_with("extDB3 v1033 (extDB-RS "), "{text}");
+        let null = std::ptr::null();
+        let code = RVExtensionArgs(buf.as_mut_ptr(), 4, null, std::ptr::null(), 0);
+        assert_eq!(code, 0);
+        let text = unsafe { CStr::from_ptr(buf.as_ptr()) }.to_str().unwrap();
+        assert_eq!(text, "not", "clamped to the buffer");
+        RVExtensionVersion(std::ptr::null_mut(), 32);
+    }
+
+    #[test]
+    fn output_is_clamped_and_ends_at_the_first_nul() {
+        // Returns what was written before the terminator, and checks that
+        // nothing after it was touched.
+        let write = |size: usize, bytes: &[u8]| {
+            let mut buf = vec![0x7fu8; 64];
+            write_output(buf.as_mut_ptr() as *mut c_char, size as c_int, bytes);
+            let end = buf.iter().position(|b| *b == 0).unwrap();
+            assert!(end < size);
+            assert!(buf[end + 1..].iter().all(|b| *b == 0x7f));
+            buf.truncate(end);
+            buf
+        };
+        assert_eq!(write(16, b"[1,[[1]]]"), b"[1,[[1]]]");
+        assert_eq!(write(16, b""), b"");
+        assert_eq!(write(1, b"abc"), b"");
+        // Exactly full, and one byte too long.
+        assert_eq!(write(4, b"abc"), b"abc");
+        assert_eq!(write(4, b"abcd"), b"abc");
+        // NUL inside, right at and beyond the limit.
+        assert_eq!(write(16, b"ab\0cd"), b"ab");
+        assert_eq!(write(16, b"\0ab"), b"");
+        assert_eq!(write(4, b"abc\0"), b"abc");
+        assert_eq!(write(4, b"abcde\0f"), b"abc");
+        // Every position within a longer reply (word-wise search).
+        for nul in 0..40 {
+            let mut bytes = [b'x'; 40];
+            bytes[nul] = 0;
+            assert_eq!(write(64, &bytes).len(), nul);
+        }
+    }
 }

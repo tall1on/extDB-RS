@@ -250,7 +250,8 @@ mod tests {
         let base = dir.join("log");
         let logger = Arc::new(Logger::new(&base, true));
         let slow = SlowQueryLog::new(logger.clone());
-        (logger, slow, base)
+        let path = logger.path().to_path_buf();
+        (logger, slow, path)
     }
 
     fn us(v: u64) -> Duration {

@@ -96,7 +96,7 @@ Number of Retrys = 1
 
 [GetTypes]
 SQL1_1 = SELECT f, dt, ts, tm, txt FROM types_test WHERE id = ?
-SQL1_INPUTS = string-1
+SQL1_INPUTS = 1
 OUTPUT = string-1,string-2,string-3,string-4,string-5
 Prepared Statement = true
 
@@ -108,17 +108,53 @@ Prepared Statement = false
 
 [InsertRow]
 SQL1_1 = INSERT INTO types_test (f, txt) VALUES (?, ?)
-SQL1_INPUTS = string-1,string-2
+SQL1_INPUTS = 1,2
 OUTPUT =
 Prepared Statement = true
 Return InsertID = true
 
 [InsertRowStr]
 SQL1_1 = INSERT INTO types_test (f, txt) VALUES (?, ?)
-SQL1_INPUTS = string-1,string-2
+SQL1_INPUTS = 1,2
 OUTPUT =
 Prepared Statement = true
 Return InsertID String = true
+
+[InsertThenSelect]
+SQL1_1 = INSERT INTO types_test (txt) VALUES (?)
+SQL1_INPUTS = 1
+SQL2_1 = SELECT 5
+OUTPUT =
+Prepared Statement = true
+Return InsertID = true
+
+[InsertThenSelectText]
+SQL1_1 = INSERT INTO types_test (txt) VALUES ($CUSTOM_1$)
+SQL1_INPUTS = string-1
+SQL2_1 = SELECT 5
+OUTPUT =
+Prepared Statement = false
+Return InsertID = true
+
+[TwoSelectsText]
+SQL1_1 = SELECT 11
+SQL2_1 = SELECT 22
+Prepared Statement = false
+
+[TwoSelectsPrep]
+SQL1_1 = SELECT 11
+SQL2_1 = SELECT 22
+Prepared Statement = true
+
+[QuotedPrep]
+SQL1_1 = SELECT CAST(? AS CHAR(20))
+SQL1_INPUTS = string-1
+Prepared Statement = true
+
+[Unquoted]
+SQL1_1 = SELECT $CUSTOM_1$
+SQL1_INPUTS = 1
+Prepared Statement = false
 
 [StripText]
 SQL1_1 = SELECT $CUSTOM_1$
@@ -132,6 +168,34 @@ Strip Chars Mode = 2
 SQL1_1 = SELECT ?
 SQL1_INPUTS = strip-1
 OUTPUT =
+Prepared Statement = true
+Strip Chars = ;
+Strip Chars Mode = 2
+
+[ColonPrep]
+SQL1_1 = SELECT 4 /'2', ':x', DATE_FORMAT(?, '%H:%i')
+SQL1_INPUTS = 1
+Prepared Statement = true
+
+[RepeatPrep]
+SQL1_1 = SELECT REPEAT('p', ?), 7, NULL, ''
+SQL1_INPUTS = 1
+Prepared Statement = true
+
+[RowsPrep]
+SQL1_1 = SELECT CONCAT(a.n, b.n, c.n), a.n, NULL FROM digits a, digits b, digits c ORDER BY 1
+Prepared Statement = true
+
+[RejectedRowText]
+SQL1_1 = SELECT REPEAT('a;', 6000) UNION ALL SELECT REPEAT('b;', 90000) UNION ALL SELECT 'c'
+OUTPUT = strip-1
+Prepared Statement = false
+Strip Chars = ;
+Strip Chars Mode = 2
+
+[RejectedRowPrep]
+SQL1_1 = SELECT REPEAT('a;', 6000) UNION ALL SELECT REPEAT('b;', 90000) UNION ALL SELECT 'c'
+OUTPUT = strip-1
 Prepared Statement = true
 Strip Chars = ;
 Strip Chars Mode = 2
@@ -261,6 +325,46 @@ fn user_case(tag: &str, user: &str, pass: &str, expect_sha2_cold: bool) {
         "InsertID String shape: {r}"
     );
 
+    // A SELECT after the INSERT keeps the id (original).
+    for name in ["InsertThenSelect", "InsertThenSelectText"] {
+        let r = call(&ext, &format!("0:CUSTOM:{name}:idcheck"));
+        let last = call(&ext, "0:SQLR:SELECT MAX(id) FROM types_test");
+        let id = last.trim_start_matches("[1,[[").trim_end_matches("]]]");
+        assert_eq!(r, format!("[1,[{id},[[5]]]]"), "{name}");
+    }
+
+    // Text mode returns the last statement's rows, prepared mode all.
+    assert_eq!(call(&ext, "0:CUSTOM:TwoSelectsText"), "[1,[[22]]]");
+    assert_eq!(call(&ext, "0:CUSTOM:TwoSelectsPrep"), "[1,[[11],[22]]]");
+
+    // Prepared `string` inputs bind the quotes too (original).
+    assert_eq!(call(&ext, "0:CUSTOM:QuotedPrep:abc"), "[1,[[\"abc\"]]]");
+
+    // Stacked statements are rejected by the server.
+    let query_error = "[0,\"Error MariaDBQueryException Exception\"]";
+    assert_eq!(call(&ext, "0:SQLR:SELECT 1; SELECT 2"), query_error);
+    let inject = "0:CUSTOM:Unquoted:1; INSERT INTO types_test (txt) VALUES (0x50574e)";
+    assert_eq!(call(&ext, inject), query_error);
+    assert_eq!(
+        call(
+            &ext,
+            "0:SQLR:SELECT COUNT(*) FROM types_test WHERE txt='PWN'"
+        ),
+        "[1,[[0]]]"
+    );
+
+    // NUL bytes end the cell instead of the whole reply.
+    assert_eq!(
+        call(&ext, "0:SQLR:SELECT CONCAT('a', CHAR(0), 'b'), 5"),
+        "[1,[[a,5]]]"
+    );
+
+    // The reason for a failed query is in the log.
+    assert_eq!(call(&ext, "0:SQLR:SELECT nosuch"), query_error);
+    let logs = read_all_logs(&dir);
+    assert!(logs.contains("Unknown column 'nosuch'"), "reason: {logs}");
+    assert!(logs.contains("Input: SELECT nosuch"), "input: {logs}");
+
     // Strip mode 2 aborts in both modes (deliberate fix).
     assert_eq!(
         call(&ext, "0:CUSTOM:StripText:1;2"),
@@ -308,6 +412,17 @@ fn user_case(tag: &str, user: &str, pass: &str, expect_sha2_cold: bool) {
         "chunk reassembly"
     );
 
+    // Colons and quotes in prepared SQL are the server's business. SQF
+    // parser off: the input itself must not contain a colon.
+    for _ in 0..2 {
+        assert_eq!(
+            call(&ext, "0:CUSTOM:ColonPrep:20240229010203"),
+            "[1,[[2,:x,01:02]]]"
+        );
+    }
+
+    large_results(&ext);
+
     // Sync call must not deadlock while async workers are busy.
     let started = Instant::now();
     let mut ids = Vec::new();
@@ -338,6 +453,112 @@ fn user_case(tag: &str, user: &str, pass: &str, expect_sha2_cold: bool) {
     }
 
     cleanup(ext, &dir);
+}
+
+/// Results around and far above the driver's read buffer sizes (8 and
+/// 64 KiB), each followed by a small one on the same connection.
+fn large_results(ext: &Ext) {
+    const NO_LIMIT: usize = 64 * 1024 * 1024;
+    // Not `assert_eq!`: a mismatch would print megabytes.
+    let check = |input: &str, expected: &str| {
+        let got = call_small(ext, input, NO_LIMIT);
+        assert!(
+            got == expected.as_bytes(),
+            "{input}: got {} bytes, expected {}: {}",
+            got.len(),
+            expected.len(),
+            String::from_utf8_lossy(&got[..got.len().min(200)])
+        );
+    };
+    let sizes = (8000..8200)
+        .step_by(7)
+        .chain((65_300..65_600).step_by(11))
+        .chain([131_072, 1_000_000, 0, 1]);
+    for n in sizes {
+        let (x, p) = ("x".repeat(n), "p".repeat(n));
+        let x = if n == 0 { "\"\"" } else { &x };
+        let p = if n == 0 { "\"\"" } else { &p };
+        check(
+            &format!("0:SQLR:SELECT REPEAT('x',{n}), 7, NULL, ''"),
+            &format!("[1,[[{x},7,\"\",\"\"]]]"),
+        );
+        check("0:SQLR:SELECT 1", "[1,[[1]]]");
+        check(
+            &format!("0:CUSTOM:RepeatPrep:{n}"),
+            &format!("[1,[[{p},7,\"\",\"\"]]]"),
+        );
+    }
+
+    // Many small rows.
+    let _ = call(ext, "0:SQLR:DROP TABLE IF EXISTS digits");
+    let _ = call(ext, "0:SQLR:CREATE TABLE digits (n INT)");
+    let _ = call(
+        ext,
+        "0:SQLR:INSERT INTO digits VALUES (0),(1),(2),(3),(4),(5),(6),(7),(8),(9)",
+    );
+    let rows: Vec<String> = (0..10_000)
+        .map(|i| format!("[{i:04},{}]", "y".repeat(40)))
+        .collect();
+    check(
+        "0:SQLR:SELECT CONCAT(a.n,b.n,c.n,d.n), REPEAT('y',40) FROM digits a, digits b, digits c, digits d ORDER BY 1",
+        &format!("[1,[{}]]", rows.join(",")),
+    );
+    let rows: Vec<String> = (0..1000)
+        .map(|i| format!("[{i:03},{},\"\"]", i / 100))
+        .collect();
+    check("0:CUSTOM:RowsPrep", &format!("[1,[{}]]", rows.join(",")));
+
+    // A further result set behind a large one.
+    let _ = call(ext, "0:SQLR:DROP PROCEDURE IF EXISTS big_test");
+    let _ = call(
+        ext,
+        "0:SQLR:CREATE PROCEDURE big_test() BEGIN SELECT REPEAT('x',100000); SELECT 7; SELECT 8; END",
+    );
+    let expected = format!("[1,[[{}],[7],[8]]]", "x".repeat(100_000));
+    check("0:SQLR:CALL big_test()", &expected);
+
+    // A row rejected while large rows are still coming in: the rest must be
+    // skipped, or the next call reads them as its own result.
+    for name in ["RejectedRowText", "RejectedRowPrep"] {
+        for _ in 0..3 {
+            check(
+                &format!("0:CUSTOM:{name}"),
+                "[0,\"Error extDB3Exception Exception\"]",
+            );
+            check("0:SQLR:SELECT 1", "[1,[[1]]]");
+        }
+    }
+    check(
+        "0:SQLR:SELECT no_such_column",
+        "[0,\"Error MariaDBQueryException Exception\"]",
+    );
+
+    // Different results on all workers at once: buffers must never mix.
+    let jobs: Vec<(String, String)> = (0..200)
+        .map(|i| {
+            let (c, n) = ((b'a' + (i % 26) as u8) as char, 1 + (i * 997) % 90_000);
+            let handle = call(ext, &format!("2:SQLR:SELECT REPEAT('{c}',{n}), {i}"));
+            let id = handle
+                .trim_start_matches("[2,\"")
+                .trim_end_matches("\"]")
+                .to_string();
+            let expected = format!("[1,[[{},{i}]]]", c.to_string().repeat(n));
+            (id, expected)
+        })
+        .collect();
+    let deadline = Instant::now() + Duration::from_secs(30);
+    for (id, expected) in &jobs {
+        let poll = format!("4:{id}");
+        let got = loop {
+            let got = call_small(ext, &poll, NO_LIMIT);
+            if got != b"[3]" {
+                break got;
+            }
+            assert!(Instant::now() < deadline, "job {id} never finished");
+            std::thread::sleep(Duration::from_millis(1));
+        };
+        assert!(got == expected.as_bytes(), "job {id}: {} bytes", got.len());
+    }
 }
 
 fn kill_recovery(root: &Ext, user: &str) {
@@ -464,11 +685,9 @@ fn full_matrix() {
     {
         assert_eq!(call(&probe, "0:SQLR:SELECT 1"), "[1,[[1]]]");
         kill_recovery(&root, "extdb_native");
-        // Async path uses pooled connections: a just-killed idle conn may
-        // fail the first checkout query once (then gets discarded); poll
-        // until a pooled query succeeds (must converge quickly).
-        let mut recovered = false;
-        for _ in 0..10 {
+        // The very first call after the connection died must succeed: it is
+        // repeated on a new connection.
+        {
             let r = call(&probe, "2:SQLR:SELECT 1");
             assert!(r.starts_with("[2,\""), "async after KILL: {r}");
             let id = r
@@ -483,13 +702,8 @@ fn full_matrix() {
                 }
                 std::thread::sleep(Duration::from_millis(10));
             }
-            if out == "[1,[[1]]]" {
-                recovered = true;
-                break;
-            }
-            eprintln!("post-KILL attempt result (retrying): {out}");
+            assert_eq!(out, "[1,[[1]]]", "first pooled query after KILL");
         }
-        assert!(recovered, "pooled query must recover after KILL");
     }
     cleanup(probe, &probe_dir);
 
@@ -523,7 +737,7 @@ fn slow_query_log_end_to_end() {
     std::fs::write(
         custom_dir.join("sleep.ini"),
         "[Default]\nVersion = 1\n\n\
-         [SleepPrep]\nSQL1_1 = SELECT SLEEP(?)\nSQL1_INPUTS = string-1\nOUTPUT =\nPrepared Statement = true\n\n\
+         [SleepPrep]\nSQL1_1 = SELECT SLEEP(?)\nSQL1_INPUTS = 1\nOUTPUT =\nPrepared Statement = true\n\n\
          [SleepText]\nSQL1_1 = SELECT SLEEP($CUSTOM_1$)\nSQL1_INPUTS = string-1\nOUTPUT =\nPrepared Statement = false\n",
     )
     .unwrap();

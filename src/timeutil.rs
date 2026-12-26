@@ -43,9 +43,10 @@ pub fn uptime2(start: Instant, token: &[u8]) -> Vec<u8> {
     }
 }
 
+/// Zero-padded like the original (`[1,[2026,02,03,04,05,06]]`).
 fn format_dt(dt: NaiveDateTime) -> Vec<u8> {
     format!(
-        "[1,[{},{},{},{},{},{}]]",
+        "[1,[{:04},{:02},{:02},{:02},{:02},{:02}]]",
         dt.year(),
         dt.month(),
         dt.day(),
@@ -228,12 +229,12 @@ mod tests {
         // 2024-01-31 23:59:59 + [1,0,0,1] = 2024-02-02 00:00:00
         assert_eq!(
             String::from_utf8(dateadd(b"[2024,1,31,23,59,59]", b"[1,0,0,1]")).unwrap(),
-            "[1,[2024,2,2,0,0,0]]"
+            "[1,[2024,02,02,00,00,00]]"
         );
         // Negative: 2024-03-01 00:00:00 + [-1,0,0,0] = 2024-02-29 (leap year)
         assert_eq!(
             String::from_utf8(dateadd(b"[2024,3,1,0,0,0]", b"[-1,0,0,0]")).unwrap(),
-            "[1,[2024,2,29,0,0,0]]"
+            "[1,[2024,02,29,00,00,00]]"
         );
     }
 

@@ -17,8 +17,8 @@ logs/ placeholder and SHA256SUMS.txt next to the output directory.
 Licence conveyance: the GPL text (LICENSE), NOTICE (copyright holder,
 GPLv3 section 7 FLOSS additional permission, PBO attribution), the
 upstream extDB3-License.txt (CC BY-NC-ND 4.0) and
-extDB3-License-FLOSS-Exception.txt, the vendored mysql_common licence
-texts, and a THIRD-PARTY-NOTICES.txt generated from Cargo.lock (reads
+extDB3-License-FLOSS-Exception.txt, the licence texts of the vendored
+mysql and mysql_common crates, and a THIRD-PARTY-NOTICES.txt generated from Cargo.lock (reads
 licence texts from the local Cargo registry cache populated by
 `cargo build`) are copied into licenses/ inside the package, plus a
 SOURCE.txt at the package root naming the Corresponding Source
@@ -130,9 +130,9 @@ def generate_third_party_notices(repo: str) -> str:
         "the dependency name/version, its licence expression as declared",
         "in its Cargo.toml, and the full licence text(s) shipped in its",
         "crate source. extDB-RS itself is GPL-3.0-or-later (see the",
-        "LICENSE file in this package); the vendored mysql_common crate",
-        "is MIT OR Apache-2.0 (see the mysql_common/ folder in this",
-        "package).",
+        "LICENSE file in this package); the vendored mysql and",
+        "mysql_common crates are MIT OR Apache-2.0 (see the folders of",
+        "the same name in this package).",
         "",
     ]
     reg_dirs = cargo_registry_src_dirs()
@@ -144,8 +144,8 @@ def generate_third_party_notices(repo: str) -> str:
         lines.append("=" * 72)
         lines.append(f"{name} {version}")
         crate_dir = None
-        vendored = os.path.join(repo, "vendor", "mysql_common")
-        if name == "mysql_common" and os.path.isdir(vendored):
+        vendored = os.path.join(repo, "vendor", name)
+        if os.path.isdir(vendored):
             crate_dir = vendored
         else:
             for reg in reg_dirs:
@@ -209,14 +209,15 @@ def copy_licenses(repo: str, out: str) -> None:
     ):
         shutil.copy2(os.path.join(repo, name), os.path.join(lic_dir, name))
         print(f"  licenses/{name}")
-    mc_dir = os.path.join(lic_dir, "mysql_common")
-    os.makedirs(mc_dir)
-    for name in ("LICENSE-MIT", "LICENSE-APACHE"):
-        shutil.copy2(
-            os.path.join(repo, "vendor", "mysql_common", name),
-            os.path.join(mc_dir, name),
-        )
-        print(f"  licenses/mysql_common/{name}")
+    for crate in ("mysql", "mysql_common"):
+        crate_dir = os.path.join(lic_dir, crate)
+        os.makedirs(crate_dir)
+        for name in ("LICENSE-MIT", "LICENSE-APACHE"):
+            shutil.copy2(
+                os.path.join(repo, "vendor", crate, name),
+                os.path.join(crate_dir, name),
+            )
+            print(f"  licenses/{crate}/{name}")
     with open(
         os.path.join(lic_dir, "THIRD-PARTY-NOTICES.txt"),
         "w",
@@ -294,7 +295,7 @@ def main() -> int:
     logs = os.path.join(out, "logs")
     os.makedirs(logs)
     with open(os.path.join(logs, ".gitkeep"), "w") as f:
-        f.write("extDB3 log files are written under logs/<Y>/<M>/<D>/<H>-<M>-<S>\n")
+        f.write("extDB3 log files are written under logs/<Y>/<M>/<D>/<H>-<M>-<S>.log\n")
 
     # --- licences + source pointer -------------------------------------------
     copy_licenses(repo, out)

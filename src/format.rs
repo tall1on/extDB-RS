@@ -15,8 +15,9 @@
 
 use crate::beguid::{beguid_from_str, parse_leading_i64};
 use crate::db::ColumnType;
-use mysql::Value;
+use mysql::{RawCell, Value};
 use std::borrow::Cow;
+use std::ffi::CStr;
 use std::fmt::Write as _;
 
 /// Shared `sql_option` struct (port of `mariaDB/abstract.h`).
@@ -259,7 +260,8 @@ pub(crate) fn push_f64(out: &mut Vec<u8>, v: f64) {
 // ---------------------------------------------------------------------------
 
 /// Parse an SQF time-array token (`[Y,M,D,H,M,S]`, possibly quote-wrapped
-/// by a preceding `string`/`string2` transform) into components.
+/// by a preceding `string`/`string2` transform) into components. Missing
+/// time components are zero, so `[Y,M,D]` is midnight (as the original).
 /// Validates ranges the way MySQL DATETIME would accept.
 pub fn parse_time_token(token: &[u8]) -> Result<(u16, u8, u8, u8, u8, u8), TransformError> {
     let mut s: &[u8] = token;
@@ -288,7 +290,7 @@ pub fn parse_time_token(token: &[u8]) -> Result<(u16, u8, u8, u8, u8, u8), Trans
         }
         count += 1;
     }
-    if count != 6 {
+    if !(3..=6).contains(&count) {
         return Err(TransformError::Ext("Invalid Time Format".into()));
     }
     let (y, mo, d, h, mi, se) = (parts[0], parts[1], parts[2], parts[3], parts[4], parts[5]);
@@ -319,9 +321,10 @@ fn format_time_literal(dt: (u16, u8, u8, u8, u8, u8)) -> Vec<u8> {
 /// (strip → beguid → bool → null → remove/add escape quotes → remove quotes
 /// → stringify → time → mysql_escape), with the deliberate fixes:
 /// text `null` emits SQL `NULL`; text `time` emits a validated
-/// `'YYYY-MM-DD HH:MM:SS'` literal; prepared `mysql_escape` and
-/// `stringify`/`stringify2` quote-wrapping are no-ops (the value is
-/// bound, not interpolated); strip mode 2 on input aborts in both modes.
+/// `'YYYY-MM-DD HH:MM:SS'` literal; prepared `mysql_escape` is a no-op;
+/// strip mode 2 on input aborts in both modes. `string`/`string2` wrap the
+/// value in both modes: a prepared `string` input stores the quotes too,
+/// which existing extDB3 data and lookups rely on.
 pub fn transform_input(
     token: &[u8],
     opt: &SqlOption,
@@ -397,14 +400,10 @@ pub(crate) fn transform_input_cow<'a>(
     if opt.string_remove_quotes {
         buf = erase_any_cow(buf, b"\"'").0;
     }
-    // Quote-wrapping constructs a text-mode SQL literal; in prepared mode
-    // the value is bound as a parameter (already a string), so wrapping
-    // would corrupt it with literal quote bytes (e.g. id = '"1"' never
-    // matches). Same rationale as the prepared mysql_escape no-op below.
-    if !prepared && opt.stringify {
+    if opt.stringify {
         buf = wrap_cow(buf, b'"');
     }
-    if !prepared && opt.stringify2 {
+    if opt.stringify2 {
         buf = wrap_cow(buf, b'\'');
     }
     if opt.time_convert {
@@ -651,47 +650,47 @@ enum CellRef<'a> {
     Double(f64),
 }
 
-fn resolve_cell<'a>(col: ColumnType, value: &'a Value) -> CellRef<'a> {
+fn resolve_cell<'a>(col: ColumnType, cell: RawCell<'a>) -> CellRef<'a> {
     use ColumnType::*;
-    match value {
-        Value::NULL => CellRef::Null,
-        Value::Date(y, mo, d, h, mi, se, _us) => {
-            let zero_date = *y == 0 && *mo == 0 && *d == 0;
+    match cell {
+        RawCell::Null => CellRef::Null,
+        RawCell::Date(y, mo, d, h, mi, se) => {
+            let zero_date = y == 0 && mo == 0 && d == 0;
             match col {
                 MYSQL_TYPE_DATE | MYSQL_TYPE_NEWDATE => {
                     if zero_date {
                         CellRef::Array(SmallInts::empty())
                     } else {
-                        CellRef::Array(SmallInts::from_slice(&[*y as i64, *mo as i64, *d as i64]))
+                        CellRef::Array(SmallInts::from_slice(&[y as i64, mo as i64, d as i64]))
                     }
                 }
                 MYSQL_TYPE_TIME | MYSQL_TYPE_TIME2 => {
-                    CellRef::Array(time_vals(false, *h as i64, *mi as i64, *se as i64))
+                    CellRef::Array(time_vals(false, h as i64, mi as i64, se as i64))
                 }
                 _ => {
                     if zero_date {
                         CellRef::Array(SmallInts::empty())
                     } else if col == MYSQL_TYPE_YEAR {
-                        CellRef::UInt(*y as u64)
+                        CellRef::UInt(y as u64)
                     } else {
                         CellRef::Array(SmallInts::from_slice(&[
-                            *y as i64, *mo as i64, *d as i64, *h as i64, *mi as i64, *se as i64,
+                            y as i64, mo as i64, d as i64, h as i64, mi as i64, se as i64,
                         ]))
                     }
                 }
             }
         }
-        Value::Time(neg, days, h, m, s, _us) => CellRef::Array(time_vals(
-            *neg,
-            (*days as i64) * 24 + *h as i64,
-            *m as i64,
-            *s as i64,
+        RawCell::Time(neg, days, h, m, s) => CellRef::Array(time_vals(
+            neg,
+            (days as i64) * 24 + h as i64,
+            m as i64,
+            s as i64,
         )),
-        Value::Float(f) => CellRef::Float(*f),
-        Value::Double(f) => CellRef::Double(*f),
-        Value::Int(i) => CellRef::Int(*i),
-        Value::UInt(u) => CellRef::UInt(*u),
-        Value::Bytes(b) => match col {
+        RawCell::Float(f) => CellRef::Float(f),
+        RawCell::Double(f) => CellRef::Double(f),
+        RawCell::Int(i) => CellRef::Int(i),
+        RawCell::UInt(u) => CellRef::UInt(u),
+        RawCell::Bytes(b) => match col {
             MYSQL_TYPE_DATE | MYSQL_TYPE_NEWDATE => CellRef::Array(parse_date_vals(b)),
             MYSQL_TYPE_DATETIME
             | MYSQL_TYPE_DATETIME2
@@ -712,7 +711,13 @@ fn resolve_cell<'a>(col: ColumnType, value: &'a Value) -> CellRef<'a> {
                 Some(f) => CellRef::Double(f),
                 None => CellRef::Text(b),
             },
-            _ => CellRef::Text(b),
+            // C-string semantics of the original: a cell ends at its first
+            // NUL. BIT(1) = 0 is a single NUL byte and becomes `""`; a raw
+            // NUL in the reply would cut it off at the FFI boundary.
+            _ => CellRef::Text(match CStr::from_bytes_until_nul(b) {
+                Ok(text) => text.to_bytes(),
+                Err(_) => b,
+            }),
         },
     }
 }
@@ -730,7 +735,7 @@ fn push_numeric(out: &mut Vec<u8>, cell: &CellRef<'_>) {
 /// Unified raw cell classification from a driver value + column type.
 /// Compatibility wrapper over [`resolve_cell`] (owned form).
 pub fn cell_kind(col: ColumnType, value: &Value) -> CellKind {
-    match resolve_cell(col, value) {
+    match resolve_cell(col, value.into()) {
         CellRef::Null => CellKind::Null,
         CellRef::Text(b) => CellKind::Text(b.to_vec()),
         CellRef::Array(vals) => CellKind::Array(fmt_ints(vals.as_slice())),
@@ -749,11 +754,11 @@ pub fn cell_kind(col: ColumnType, value: &Value) -> CellKind {
 pub(crate) fn append_sql_cell(
     out: &mut Vec<u8>,
     col: ColumnType,
-    value: &Value,
+    cell: RawCell<'_>,
     string_mode: u8,
     null_obj: bool,
 ) {
-    match resolve_cell(col, value) {
+    match resolve_cell(col, cell) {
         CellRef::Null => {
             if null_obj {
                 out.extend_from_slice(b"objNull");
@@ -793,7 +798,7 @@ pub(crate) fn append_sql_cell(
 /// [`append_sql_cell`].
 pub fn format_sql_cell(col: ColumnType, value: &Value, string_mode: u8, null_obj: bool) -> Vec<u8> {
     let mut out = Vec::new();
-    append_sql_cell(&mut out, col, value, string_mode, null_obj);
+    append_sql_cell(&mut out, col, value.into(), string_mode, null_obj);
     out
 }
 
@@ -804,22 +809,22 @@ pub fn format_sql_cell(col: ColumnType, value: &Value, string_mode: u8, null_obj
 pub(crate) fn append_custom_cell(
     out: &mut Vec<u8>,
     col: ColumnType,
-    value: &Value,
+    cell: RawCell<'_>,
     opt: &SqlOption,
     strip_chars: &[u8],
     strip_mode: i32,
     scratch: &mut Vec<u8>,
 ) -> Result<(), TransformError> {
-    let cell = resolve_cell(col, value);
+    let cell = resolve_cell(col, cell);
     // Write plain and quoted values in place. Only transformations
     // that inspect the bytes need a separate numeric scratch buffer.
-    if !matches!(cell, CellRef::Null | CellRef::Array(_))
-        && !(opt.strip
-            || opt.beguid_convert
-            || opt.bool_convert
-            || opt.string_remove_escape_quotes
-            || opt.string_add_escape_quotes
-            || opt.string_remove_quotes)
+    if !(matches!(cell, CellRef::Null | CellRef::Array(_))
+        || opt.strip
+        || opt.beguid_convert
+        || opt.bool_convert
+        || opt.string_remove_escape_quotes
+        || opt.string_add_escape_quotes
+        || opt.string_remove_quotes)
     {
         if opt.stringify2 {
             out.push(b'\'');
@@ -883,7 +888,7 @@ pub fn format_custom_cell(
     append_custom_cell(
         &mut out,
         col,
-        value,
+        value.into(),
         opt,
         strip_chars,
         strip_mode,
@@ -896,9 +901,10 @@ pub fn format_custom_cell(
 // Result assembly
 // ---------------------------------------------------------------------------
 
-/// Reserve room for typical short results, including the closing brackets.
+/// Reserve room for a typical result of a few rows, so that it does not have
+/// to grow several times.
 pub(crate) fn result_buffer() -> Vec<u8> {
-    let mut out = Vec::with_capacity(128);
+    let mut out = Vec::with_capacity(512);
     out.extend_from_slice(b"[1,[");
     out
 }
@@ -1151,6 +1157,27 @@ mod tests {
     }
 
     #[test]
+    fn cells_end_at_first_nul() {
+        // BIT(1) = 0 arrives as one NUL byte; it must never reach the reply.
+        let bit0 = Value::Bytes(vec![0]);
+        assert_eq!(
+            format_sql_cell(ColumnType::MYSQL_TYPE_BIT, &bit0, 0, false),
+            b"\"\""
+        );
+        let embedded = Value::Bytes(b"a\0b".to_vec());
+        assert_eq!(
+            format_sql_cell(ColumnType::MYSQL_TYPE_VAR_STRING, &embedded, 1, false),
+            b"\"a\""
+        );
+        let mut o = opt();
+        o.stringify = true;
+        assert_eq!(
+            format_custom_cell(ColumnType::MYSQL_TYPE_BLOB, &embedded, &o, b"", 0),
+            Ok(b"\"a\"".to_vec())
+        );
+    }
+
+    #[test]
     fn input_transforms() {
         // bool text mode: "1" -> true, anything else -> false
         let mut o = opt();
@@ -1200,19 +1227,18 @@ mod tests {
             transform_input(b"abc", &o, b"", 0, false),
             Ok(InputValue::Text(b"'abc'".to_vec()))
         );
-        // stringify/stringify2 are no-ops in prepared mode: the value is
-        // bound as a parameter, not interpolated as a quoted literal.
+        // Prepared mode binds the quotes as part of the value (original).
         let mut o = opt();
         o.stringify = true;
         assert_eq!(
             transform_input(b"abc", &o, b"", 0, true),
-            Ok(InputValue::Text(b"abc".to_vec()))
+            Ok(InputValue::Text(b"\"abc\"".to_vec()))
         );
         let mut o = opt();
         o.stringify2 = true;
         assert_eq!(
             transform_input(b"abc", &o, b"", 0, true),
-            Ok(InputValue::Text(b"abc".to_vec()))
+            Ok(InputValue::Text(b"'abc'".to_vec()))
         );
         // remove/add escape quotes + remove_quotes
         let mut o = opt();
@@ -1286,6 +1312,13 @@ mod tests {
             transform_input(b"[2024,1,2,3,4,5]", &o, b"", 0, true),
             Ok(InputValue::DateTime(2024, 1, 2, 3, 4, 5))
         );
+        // date only -> midnight (original); a lone year stays invalid
+        assert_eq!(
+            transform_input(b"[2024,1,2]", &o, b"", 0, true),
+            Ok(InputValue::DateTime(2024, 1, 2, 0, 0, 0))
+        );
+        assert!(transform_input(b"[2024]", &o, b"", 0, true).is_err());
+        assert!(transform_input(b"[2024,1,2,3,4,5,6]", &o, b"", 0, true).is_err());
         // text -> validated literal (deliberate fix)
         assert_eq!(
             transform_input(b"[2024,1,2,3,4,5]", &o, b"", 0, false),

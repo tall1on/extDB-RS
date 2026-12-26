@@ -4,25 +4,28 @@
  * See LICENSE and NOTICE in the repository root. */
 //! Per-database connection pool over long-lived `mysql::Conn`s.
 //!
-//! - Retained cap = worker count. Checkout pops idle (ping-validated when
-//!   idle > 30 s), else creates below cap (connecting outside the lock),
-//!   else waits on a Condvar (worker path; progress is guaranteed because
+//! - Retained cap = worker count. Checkout pops idle, else creates
+//!   below cap (connecting outside the lock), else waits on a Condvar (worker path; progress is guaranteed because
 //!   each job holds at most one connection and workers ≤ cap).
-//! - Sync/setup checkout may exceed the cap by one transient overflow
-//!   connection, closed on return — the synchronous path never stalls
-//!   behind async load. This and explicit ini thread counts are the only
-//!   beyond-cap cases.
+//! - Sync/setup checkout may exceed the cap by an overflow connection —
+//!   the synchronous path never stalls behind async load. One of these is
+//!   kept as a spare, so a sync call made while every worker is busy does
+//!   not have to log in to the server on the Arma thread each time.
+//! - Idle connections are handed out without a ping, which would cost a
+//!   round trip, for sync calls on the Arma thread. Callers repeat a
+//!   statement once when a reused connection turns out to be dead.
 //! - Connections that error with conn-loss codes are discarded, never
-//!   returned. Prepared-statement cache lives on the `Conn`, so retaining
-//!   connections retains cache hits.
+//!   returned. A lost connection also retires every other connection opened
+//!   before it (`generation`): after a server restart they are all dead,
+//!   and each would otherwise fail one more statement.
+//! - Prepared-statement cache lives on the `Conn`, so retaining connections
+//!   retains cache hits.
 
 use crate::db::{connect, DbConfig, DbError};
 use mysql::Conn;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar};
 use std::time::{Duration, Instant};
-
-const STALE_AFTER: Duration = Duration::from_secs(30);
 
 pub struct PooledConn {
     conn: Conn,
@@ -33,6 +36,12 @@ struct PoolState {
     idle: Vec<PooledConn>,
     /// Idle + checked-out non-overflow connections.
     live: usize,
+    /// One idle overflow connection, not counted in `live`.
+    spare: Option<PooledConn>,
+    /// Bumped when a connection is lost; older ones are not reused.
+    generation: u64,
+    /// Checkouts blocked on `cond`; nobody needs waking while it is 0.
+    waiting: usize,
 }
 
 pub struct DatabasePool {
@@ -50,6 +59,8 @@ pub struct Checkout {
     conn: Option<Conn>,
     overflow: bool,
     bad: bool,
+    reused: bool,
+    generation: u64,
 }
 
 impl Checkout {
@@ -63,6 +74,18 @@ impl Checkout {
         self.bad = true;
     }
 
+    /// The server connection is gone: discard it, and every connection that
+    /// was opened before this point with it.
+    pub fn mark_lost(&mut self) {
+        self.bad = true;
+        self.pool.retire(self.generation);
+    }
+
+    /// False when the connection was opened for this checkout.
+    pub fn is_reused(&self) -> bool {
+        self.reused
+    }
+
     pub fn is_overflow(&self) -> bool {
         self.overflow
     }
@@ -71,7 +94,9 @@ impl Checkout {
 impl Drop for Checkout {
     fn drop(&mut self) {
         if let Some(conn) = self.conn.take() {
-            self.pool.return_conn(conn, self.overflow, self.bad);
+            let reusable = !self.bad;
+            self.pool
+                .return_conn(conn, self.overflow, reusable, self.generation);
         }
     }
 }
@@ -89,6 +114,9 @@ impl DatabasePool {
             state: std::sync::Mutex::new(PoolState {
                 idle: Vec::new(),
                 live: 0,
+                spare: None,
+                generation: 0,
+                waiting: 0,
             }),
             cond: Condvar::new(),
         }
@@ -104,48 +132,76 @@ impl DatabasePool {
         connect(&self.cfg, size.max(1))
     }
 
-    fn return_conn(&self, conn: Conn, overflow: bool, bad: bool) {
-        if bad || overflow {
-            // Socket close IO happens here, before taking the lock.
-            drop(conn);
-            if !overflow {
-                let mut st = crate::lock(&self.state);
-                st.live = st.live.saturating_sub(1);
-                self.cond.notify_one();
-            }
-            return;
-        }
-        let mut st = crate::lock(&self.state);
-        st.idle.push(PooledConn {
+    fn return_conn(&self, conn: Conn, overflow: bool, reusable: bool, generation: u64) {
+        let conn = PooledConn {
             conn,
             last_used: Instant::now(),
-        });
-        self.cond.notify_one();
+        };
+        let (unused, wake) = {
+            let mut st = crate::lock(&self.state);
+            let wake = !overflow && st.waiting > 0;
+            let reusable = reusable && generation == st.generation;
+            let unused = if reusable && !overflow {
+                st.idle.push(conn);
+                None
+            } else if reusable && st.spare.is_none() {
+                st.spare = Some(conn);
+                None
+            } else {
+                if !overflow {
+                    st.live = st.live.saturating_sub(1);
+                }
+                Some(conn)
+            };
+            (unused, wake)
+        };
+        if wake {
+            self.cond.notify_one();
+        }
+        // Socket close IO happens here, after releasing the lock.
+        drop(unused);
     }
 
-    /// Checkout a connection. `allow_overflow` (sync/setup path) may create
-    /// one transient connection above the retained cap instead of waiting.
-    pub fn checkout(self: &Arc<Self>, allow_overflow: bool) -> Result<Checkout, DbError> {
-        enum Action {
-            Stale(Conn),
-            CreatePooled,
-            CreateOverflow,
+    /// Stop reusing all connections of `generation` (see [`PoolState`]).
+    /// Idle ones are closed now, checked-out ones when they are returned.
+    fn retire(&self, generation: u64) {
+        let dropped = {
+            let mut st = crate::lock(&self.state);
+            if st.generation != generation {
+                return; // already retired by another caller
+            }
+            st.generation += 1;
+            let idle = std::mem::take(&mut st.idle);
+            st.live = st.live.saturating_sub(idle.len());
+            (idle, st.spare.take())
+        };
+        self.cond.notify_all();
+        drop(dropped);
+    }
+
+    /// Give up a connection slot reserved by `checkout`.
+    fn release_slot(&self, overflow: bool) {
+        if !overflow {
+            let mut st = crate::lock(&self.state);
+            st.live = st.live.saturating_sub(1);
+            self.cond.notify_one();
         }
+    }
+
+    /// Checkout a connection. `allow_overflow` (sync/setup path) may use
+    /// one connection above the retained cap instead of waiting.
+    pub fn checkout(self: &Arc<Self>, allow_overflow: bool) -> Result<Checkout, DbError> {
         loop {
-            let action = {
+            let (found, overflow, generation) = {
                 let mut st = crate::lock(&self.state);
+                let generation = st.generation;
                 if let Some(pc) = st.idle.pop() {
-                    if pc.last_used.elapsed() > STALE_AFTER {
-                        // Ping-validated below, outside the lock.
-                        Action::Stale(pc.conn)
-                    } else {
-                        return Ok(self.wrap(pc.conn, false));
-                    }
+                    (Some(pc), false, generation)
                 } else if st.live < self.max_retained {
                     st.live += 1;
-                    Action::CreatePooled
+                    (None, false, generation)
                 } else if allow_overflow {
-                    Action::CreateOverflow
+                    (st.spare.take(), true, generation)
                 } else {
                     // Wait on the guard we already hold: registering with
                     // the condvar and releasing the lock are atomic, so a
@@ -153,46 +209,43 @@ impl DatabasePool {
                     // (the previous drop-then-relock pattern could lose the
                     // wakeup and stall for the full timeout). The timeout
                     // remains as a spurious-wakeup recheck bound.
-                    let _ = self
+                    st.waiting += 1;
+                    let (mut st, _) = self
                         .cond
                         .wait_timeout(st, Duration::from_secs(5))
                         .unwrap_or_else(|e| e.into_inner());
+                    st.waiting -= 1;
                     continue;
                 }
             };
-            match action {
-                Action::Stale(mut conn) => match conn.ping() {
-                    Ok(()) => return Ok(self.wrap(conn, false)),
-                    Err(_) => {
-                        drop(conn);
-                        let mut st = crate::lock(&self.state);
-                        st.live = st.live.saturating_sub(1);
-                        self.cond.notify_one();
-                    }
-                },
-                Action::CreatePooled => match self.connect_new() {
-                    Ok(conn) => return Ok(self.wrap(conn, false)),
-                    Err(e) => {
-                        let mut st = crate::lock(&self.state);
-                        st.live = st.live.saturating_sub(1);
-                        self.cond.notify_one();
-                        return Err(e);
-                    }
-                },
-                Action::CreateOverflow => {
-                    let conn = self.connect_new()?;
-                    return Ok(self.wrap(conn, true));
-                }
+            // All connection IO below runs outside the lock.
+            if let Some(pc) = found {
+                return Ok(self.wrap(pc.conn, overflow, true, generation));
             }
+            return match self.connect_new() {
+                Ok(conn) => Ok(self.wrap(conn, overflow, false, generation)),
+                Err(e) => {
+                    self.release_slot(overflow);
+                    Err(e)
+                }
+            };
         }
     }
 
-    fn wrap(self: &Arc<Self>, conn: Conn, overflow: bool) -> Checkout {
+    fn wrap(
+        self: &Arc<Self>,
+        conn: Conn,
+        overflow: bool,
+        reused: bool,
+        generation: u64,
+    ) -> Checkout {
         Checkout {
             pool: self.clone(),
             conn: Some(conn),
             overflow,
             bad: false,
+            reused,
+            generation,
         }
     }
 
@@ -204,7 +257,9 @@ impl DatabasePool {
     }
 
     /// Drop idle connections older than `max_idle`, keeping at least the
-    /// newest one warm. Called by the reaper thread every 60 s.
+    /// newest one warm. The spare connection stays as well: replacing it
+    /// means a login on the Arma thread. Called by the reaper thread every
+    /// 60 s.
     pub fn prune_idle(&self, max_idle: Duration) {
         // Partition under the lock, but drop the pruned connections (socket
         // close IO) after releasing it.
@@ -270,6 +325,17 @@ mod tests {
         let err = pool.checkout(false).err().expect("connect must fail");
         assert_eq!(err.kind, DbErrorKind::Connector);
         assert_eq!(pool.live_count(), 0, "failed reserve must be rolled back");
+    }
+
+    #[test]
+    fn retire_only_advances_the_current_generation() {
+        let pool = DatabasePool::new(cfg(), 2, Arc::new(AtomicUsize::new(64)));
+        pool.retire(0);
+        assert_eq!(crate::lock(&pool.state).generation, 1);
+        // A second connection of the old generation failing later must not
+        // throw away the replacements that were opened in the meantime.
+        pool.retire(0);
+        assert_eq!(crate::lock(&pool.state).generation, 1);
     }
 
     #[test]

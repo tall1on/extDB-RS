@@ -18,8 +18,8 @@
 //!   on long-lived pooled connections, replacing the original's manual
 //!   per-session statement map.
 
-use mysql::{Conn, Error, OptsBuilder, Params, QueryResult, Row};
-use std::fmt;
+use mysql::{Conn, DriverError, Error, OptsBuilder, PacketCodecError, Params, QueryResult, RawRow};
+use std::{fmt, io};
 
 /// `ColumnType` is re-exported by the `mysql` crate under `consts`.
 pub use mysql::consts::ColumnType;
@@ -48,6 +48,10 @@ pub struct DbError {
     pub message: String,
     /// True when the connection must be discarded, never returned to the pool.
     pub discard: bool,
+    /// True when the server connection was lost (implies `discard`): other
+    /// pooled connections of the same age are most likely dead as well, and
+    /// the statement can be repeated on a new one.
+    pub lost: bool,
 }
 
 impl DbError {
@@ -62,20 +66,47 @@ impl DbError {
         }
     }
 
+    /// Exception name as the original wrote it to the log.
+    pub fn exception_name(&self) -> &'static str {
+        match self.kind {
+            DbErrorKind::Connector => "MariaDBConnectorException",
+            DbErrorKind::Query => "MariaDBQueryException",
+            DbErrorKind::Stmt0 => "MariaDBStatementException0",
+            DbErrorKind::Stmt1 => "MariaDBStatementException1",
+            DbErrorKind::Ext => "extDB3Exception",
+        }
+    }
+
     pub fn ext(message: impl Into<String>) -> DbError {
         DbError {
             kind: DbErrorKind::Ext,
             message: message.into(),
             discard: false,
+            lost: false,
         }
     }
 
     pub fn from_mysql(kind: DbErrorKind, err: Error) -> DbError {
         let discard = is_conn_loss(&err);
+        // A DriverError other than a desynchronised stream, or a statement
+        // or row above max_allowed_packet, is no sign of a dead server: drop
+        // that connection, but keep the rest of the pool and do not retry.
+        let lost = discard
+            && match &err {
+                Error::DriverError(e) => matches!(e, DriverError::PacketOutOfSync),
+                Error::CodecError(e) => !matches!(e, PacketCodecError::PacketTooLarge),
+                _ => true,
+            };
+        let message = match err {
+            // The bare server message, as the original logged it.
+            Error::MySqlError(e) => e.message,
+            e => e.to_string(),
+        };
         DbError {
             kind,
-            message: err.to_string(),
+            message,
             discard,
+            lost,
         }
     }
 }
@@ -88,14 +119,17 @@ impl fmt::Display for DbError {
 
 impl std::error::Error for DbError {}
 
-/// Connection-loss heuristic: connectivity errors, or server error codes
-/// CR_SERVER_GONE_ERROR (2006) / CR_SERVER_LOST (2013) / CR_SERVER_LOST_EXTENDED (2055).
+/// Connection-loss heuristic: connectivity errors, client codes
+/// CR_SERVER_GONE_ERROR (2006) / CR_SERVER_LOST (2013) /
+/// CR_SERVER_LOST_EXTENDED (2055), or the server announcing that it closes
+/// the connection: ER_SERVER_SHUTDOWN (1053), MariaDB
+/// ER_CONNECTION_KILLED (1927), MySQL ER_CLIENT_INTERACTION_TIMEOUT (4031).
 pub fn is_conn_loss(err: &Error) -> bool {
     if err.is_connectivity_error() {
         return true;
     }
     match err {
-        Error::MySqlError(m) => matches!(m.code, 2006 | 2013 | 2055),
+        Error::MySqlError(m) => matches!(m.code, 1053 | 1927 | 2006 | 2013 | 2055 | 4031),
         _ => false,
     }
 }
@@ -121,53 +155,66 @@ pub fn connect(cfg: &DbConfig, stmt_cache_size: usize) -> Result<Conn, DbError> 
     Conn::new(opts).map_err(|e| DbError::from_mysql(DbErrorKind::Connector, e))
 }
 
+/// Why a row callback stopped.
+#[derive(Debug)]
+pub enum RowError {
+    /// The row packet could not be decoded.
+    Malformed(io::Error),
+    /// A cell was rejected while formatting it.
+    Format(DbError),
+}
+
+impl From<io::Error> for RowError {
+    fn from(err: io::Error) -> RowError {
+        RowError::Malformed(err)
+    }
+}
+
+impl From<DbError> for RowError {
+    fn from(err: DbError) -> RowError {
+        RowError::Format(err)
+    }
+}
+
 /// Shared result-streaming loop for text and prepared execution: every row
 /// of every result set (multi-result merge, as the original's
-/// `mysql_next_result` loop) is handed to `on_row` as a borrowed `&Row`
-/// plus the result set's columns — no per-row `Vec<Value>` clone. Returns
-/// the last insert id seen (0 if none).
+/// `mysql_next_result` loop) is handed to `on_row` as a [`RawRow`], whose
+/// cells borrow from the network packet — nothing is allocated per row.
+///
+/// Returns the insert id of the last statement that produced no result set
+/// (0 when it generated none), or `None` when there were only result sets:
+/// a SELECT leaves an earlier INSERT's id alone, as `mysql_insert_id` does.
 fn drain_results<'c, 't, 'tc, T, F>(
     qr: &mut QueryResult<'c, 't, 'tc, T>,
     kind: DbErrorKind,
     on_row: &mut F,
-) -> Result<u64, DbError>
+) -> Result<Option<u64>, DbError>
 where
     T: mysql::prelude::Protocol,
-    F: FnMut(&[ColumnType], &Row) -> Result<(), DbError>,
+    F: FnMut(RawRow<'_>) -> Result<(), RowError>,
 {
-    let mut insert_id: u64 = 0;
+    let mut insert_id: Option<u64> = None;
     while let Some(mut set) = qr.iter() {
-        if let Some(id) = set.last_insert_id() {
-            insert_id = id;
+        if set.columns().as_ref().is_empty() {
+            insert_id = Some(set.last_insert_id().unwrap_or(0));
         }
-        // The metadata borrow must end before iteration. Keep common
-        // projections on the stack, with no width limit for SELECT *.
-        let mut inline = [ColumnType::MYSQL_TYPE_NULL; 32];
-        let wide;
-        let columns = set.columns();
-        let columns = columns.as_ref();
-        let cols = if columns.len() <= inline.len() {
-            for (dst, col) in inline.iter_mut().zip(columns) {
-                *dst = col.column_type();
+        match set.for_each_raw_row(&mut *on_row) {
+            Ok(Ok(())) => {}
+            Ok(Err(RowError::Format(e))) => return Err(e),
+            Ok(Err(RowError::Malformed(e))) => {
+                return Err(DbError::from_mysql(kind, Error::IoError(e)))
             }
-            &inline[..columns.len()]
-        } else {
-            wide = columns.iter().map(|c| c.column_type()).collect::<Vec<_>>();
-            wide.as_slice()
-        };
-        for row_res in set.by_ref() {
-            let row = row_res.map_err(|e| DbError::from_mysql(kind, e))?;
-            on_row(cols, &row)?;
+            Err(e) => return Err(DbError::from_mysql(kind, e)),
         }
     }
     Ok(insert_id)
 }
 
 /// Run a text query, streaming every row to `on_row`.
-/// Returns the last insert id seen (0 if none).
-pub fn text_query<F>(conn: &mut Conn, sql: &str, mut on_row: F) -> Result<u64, DbError>
+/// Returns the insert id (see [`drain_results`]).
+pub fn text_query<F>(conn: &mut Conn, sql: &str, mut on_row: F) -> Result<Option<u64>, DbError>
 where
-    F: FnMut(&[ColumnType], &Row) -> Result<(), DbError>,
+    F: FnMut(RawRow<'_>) -> Result<(), RowError>,
 {
     use mysql::prelude::Queryable;
     let mut qr = conn
@@ -184,13 +231,13 @@ pub fn prep_execute<F>(
     sql: &str,
     params: Vec<mysql::Value>,
     mut on_row: F,
-) -> Result<u64, DbError>
+) -> Result<Option<u64>, DbError>
 where
-    F: FnMut(&[ColumnType], &Row) -> Result<(), DbError>,
+    F: FnMut(RawRow<'_>) -> Result<(), RowError>,
 {
     use mysql::prelude::Queryable;
     let stmt = conn
-        .prep(sql)
+        .prep_raw(sql)
         .map_err(|e| DbError::from_mysql(DbErrorKind::Stmt0, e))?;
     if stmt.params().len() != params.len() {
         return Err(DbError {
@@ -201,6 +248,7 @@ where
                 stmt.params().len()
             ),
             discard: true,
+            lost: false,
         });
     }
     let mut qr = conn
@@ -209,6 +257,47 @@ where
     drain_results(&mut qr, DbErrorKind::Stmt1, &mut on_row)
 }
 
-/// Shared `NULL` fallback for absent row cells (matches the previous
-/// `collect_values` fallback semantics without cloning the row).
-pub(crate) static NULL_VALUE: mysql::Value = mysql::Value::NULL;
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use mysql::MySqlError;
+
+    fn server_error(code: u16) -> DbError {
+        DbError::from_mysql(
+            DbErrorKind::Query,
+            Error::MySqlError(MySqlError {
+                state: "HY000".into(),
+                message: "server text".into(),
+                code,
+            }),
+        )
+    }
+
+    #[test]
+    fn lost_connections_are_told_apart_from_sql_errors() {
+        for code in [1053, 1927, 2006, 2013, 2055, 4031] {
+            let e = server_error(code);
+            assert!(e.lost && e.discard, "{code}");
+        }
+        // Unknown column / duplicate key: the connection stays usable.
+        for code in [1054, 1062] {
+            let e = server_error(code);
+            assert!(!e.lost && !e.discard, "{code}");
+            assert_eq!(e.message, "server text");
+        }
+        let io = std::io::Error::from(std::io::ErrorKind::ConnectionReset);
+        assert!(DbError::from_mysql(DbErrorKind::Query, Error::IoError(io)).lost);
+        // What a server that closed an idle connection looks like when its
+        // farewell packet is read as the reply to the next statement.
+        let e = Error::CodecError(PacketCodecError::PacketsOutOfSync);
+        assert!(DbError::from_mysql(DbErrorKind::Query, e).lost);
+        // Too large to send: must neither retire the pool nor be repeated.
+        for e in [
+            Error::DriverError(DriverError::PacketTooLarge),
+            Error::CodecError(PacketCodecError::PacketTooLarge),
+        ] {
+            let e = DbError::from_mysql(DbErrorKind::Query, e);
+            assert!(e.discard && !e.lost);
+        }
+    }
+}
