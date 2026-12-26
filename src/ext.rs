@@ -60,7 +60,6 @@ pub struct ExtInfo {
 
 #[derive(Debug)]
 struct StoredResult {
-    wait: bool,
     message: Vec<u8>,
     /// Offset cursor for multi-part retrieval.
     offset: usize,
@@ -68,54 +67,48 @@ struct StoredResult {
 
 /// One async job's result slot. The submit path inserts the cell (in
 /// `Pending` state) into the sharded results map, the worker completes
-/// it directly through its `Arc` (no map lock on completion), and a
-/// poll locks only this cell — never a global results mutex. `None`
-/// inside means the result was already taken by a retrieval.
+/// it directly through its `Arc` (no map lock on completion). Scripts poll
+/// a pending job over and over, so that only reads `ready`; the result
+/// itself is behind the lock. `None` inside a ready cell means it was
+/// already taken by a retrieval.
 struct ResultCell {
+    ready: AtomicBool,
     inner: Mutex<Option<StoredResult>>,
 }
 
 impl ResultCell {
     fn pending() -> Arc<Self> {
         Arc::new(ResultCell {
-            inner: Mutex::new(Some(StoredResult {
-                wait: true,
-                message: Vec::new(),
-                offset: 0,
-            })),
+            ready: AtomicBool::new(false),
+            inner: Mutex::new(None),
         })
     }
 
     fn ready(message: Vec<u8>) -> Arc<Self> {
         Arc::new(ResultCell {
-            inner: Mutex::new(Some(StoredResult {
-                wait: false,
-                message,
-                offset: 0,
-            })),
+            ready: AtomicBool::new(true),
+            inner: Mutex::new(Some(StoredResult { message, offset: 0 })),
         })
     }
 
     fn complete(&self, message: Vec<u8>) {
-        *crate::lock(&self.inner) = Some(StoredResult {
-            wait: false,
-            message,
-            offset: 0,
-        });
+        *crate::lock(&self.inner) = Some(StoredResult { message, offset: 0 });
+        // Release: whoever sees `ready` also finds the message.
+        self.ready.store(true, Ordering::Release);
     }
 }
 
 /// Results map sharded by `id & (RESULT_SHARDS - 1)` (sequential IDs
 /// distribute evenly). Inserts/removals take one shard's write lock;
-/// polls clone the cell `Arc` under a brief read lock, then work on the
-/// cell without touching the map again.
+/// polls clone the cell `Arc` of a finished job under a brief read lock,
+/// then work on the cell without touching the map again.
 const RESULT_SHARDS: usize = 32;
 
-/// FxHash-style hasher (rustc-hash algorithm) for the results shards.
-/// Keys are sequential internal IDs (not attacker-controlled), and the
-/// poll path — the hottest map user — is latency-sensitive on the Arma
-/// calling thread; SipHash cost dominated the lookup. Not DoS-resistant
-/// by design (nothing external can choose an ID).
+/// FxHash-style hasher (rustc-hash algorithm) for the results shards and
+/// the protocol names. Keys are sequential internal IDs or the few names
+/// the server's own scripts register (not attacker-controlled), and both
+/// lookups run on the Arma calling thread; SipHash cost dominated them.
+/// Not DoS-resistant by design.
 #[derive(Default)]
 struct FxHasher {
     hash: u64,
@@ -147,6 +140,65 @@ impl std::hash::Hasher for FxHasher {
 
 type FxBuildHasher = std::hash::BuildHasherDefault<FxHasher>;
 type ResultsMap = HashMap<u64, Arc<ResultCell>, FxBuildHasher>;
+type ProtocolMap = HashMap<String, Arc<dyn Protocol>, FxBuildHasher>;
+
+/// What `4:`/`5:` find under an ID.
+enum Lookup {
+    /// Never issued, or already retrieved.
+    Unknown,
+    /// Still queued or running.
+    Pending,
+    Ready(Arc<ResultCell>),
+}
+
+/// Reply to a poll for a job that has not finished.
+const PENDING_REPLY: Reply = Reply::Static(b"[3]");
+
+/// Reply to one call. Only results are on the heap: queueing a job and
+/// asking for it are what scripts do most, all of it on the Arma thread.
+pub enum Reply {
+    Static(&'static [u8]),
+    /// `[2,"<id>"]`
+    Handle(u64),
+    Owned(Vec<u8>),
+}
+
+/// `[2,"` + the longest `u64` + `"]`.
+const HANDLE_LEN: usize = 4 + 20 + 2;
+
+impl Reply {
+    const EMPTY: Reply = Reply::Static(b"");
+
+    /// Pass the text of the reply to `f`.
+    pub fn with_bytes<R>(&self, f: impl FnOnce(&[u8]) -> R) -> R {
+        let mut id = match self {
+            Reply::Static(bytes) => return f(bytes),
+            Reply::Owned(bytes) => return f(bytes),
+            Reply::Handle(id) => *id,
+        };
+        let mut text = [0; HANDLE_LEN];
+        let mut start = HANDLE_LEN - 2;
+        text[start..].copy_from_slice(b"\"]");
+        loop {
+            start -= 1;
+            text[start] = b'0' + (id % 10) as u8;
+            id /= 10;
+            if id == 0 {
+                break;
+            }
+        }
+        start -= 4;
+        text[start..start + 4].copy_from_slice(b"[2,\"");
+        f(&text[start..])
+    }
+
+    fn into_vec(self) -> Vec<u8> {
+        match self {
+            Reply::Owned(bytes) => bytes,
+            other => other.with_bytes(<[u8]>::to_vec),
+        }
+    }
+}
 
 struct ResultsStore {
     shards: Vec<RwLock<ResultsMap>>,
@@ -169,8 +221,12 @@ impl ResultsStore {
         crate::write(self.shard(id)).insert(id, cell);
     }
 
-    fn lookup(&self, id: u64) -> Option<Arc<ResultCell>> {
-        crate::read(self.shard(id)).get(&id).cloned()
+    fn lookup(&self, id: u64) -> Lookup {
+        match crate::read(self.shard(id)).get(&id) {
+            None => Lookup::Unknown,
+            Some(cell) if !cell.ready.load(Ordering::Acquire) => Lookup::Pending,
+            Some(cell) => Lookup::Ready(cell.clone()),
+        }
     }
 
     fn remove(&self, id: u64) {
@@ -179,7 +235,7 @@ impl ResultsStore {
 }
 
 struct Shared {
-    protocols: RwLock<HashMap<String, Arc<dyn Protocol>>>,
+    protocols: RwLock<ProtocolMap>,
     pools: RwLock<HashMap<String, Arc<DatabasePool>>>,
     results: ResultsStore,
     counter: AtomicU64,
@@ -417,7 +473,7 @@ impl Ext {
         }
 
         let shared = Arc::new(Shared {
-            protocols: RwLock::new(HashMap::new()),
+            protocols: RwLock::new(ProtocolMap::default()),
             pools: RwLock::new(HashMap::new()),
             results: ResultsStore::new(),
             counter: AtomicU64::new(FIRST_ID),
@@ -585,52 +641,50 @@ impl Ext {
         id
     }
 
-    fn get_single(&self, id: u64, limit: usize) -> Vec<u8> {
+    fn get_single(&self, id: u64, limit: usize) -> Reply {
         // Clone the cell Arc under a brief shard read lock, then take
         // the payload under the cell lock only; the common offset-0
         // path moves the stored buffer with no copy at all. A second
         // concurrent poll of the same id sees the taken (None) cell and
         // returns empty, matching the old remove-then-absent outcome.
-        let Some(cell) = self.shared.results.lookup(id) else {
-            return Vec::new();
+        let cell = match self.shared.results.lookup(id) {
+            Lookup::Ready(cell) => cell,
+            Lookup::Pending => return PENDING_REPLY,
+            Lookup::Unknown => return Reply::EMPTY,
         };
         let taken = {
             let mut inner = crate::lock(&cell.inner);
             let Some(entry) = inner.as_mut() else {
-                return Vec::new();
+                return Reply::EMPTY;
             };
-            if entry.wait {
-                return b"[3]".to_vec();
-            }
             if entry.message.len() - entry.offset > limit {
-                return b"[5]".to_vec();
+                return Reply::Static(b"[5]");
             }
             inner.take().expect("entry checked present above")
         };
         self.shared.results.remove(id);
-        if taken.offset == 0 {
+        Reply::Owned(if taken.offset == 0 {
             taken.message
         } else {
             taken.message[taken.offset..].to_vec()
-        }
+        })
     }
 
-    fn get_multi(&self, id: u64, limit: usize) -> Vec<u8> {
-        let Some(cell) = self.shared.results.lookup(id) else {
-            return Vec::new();
+    fn get_multi(&self, id: u64, limit: usize) -> Reply {
+        let cell = match self.shared.results.lookup(id) {
+            Lookup::Ready(cell) => cell,
+            Lookup::Pending => return PENDING_REPLY,
+            Lookup::Unknown => return Reply::EMPTY,
         };
         let mut inner = crate::lock(&cell.inner);
         let Some(entry) = inner.as_mut() else {
-            return Vec::new();
+            return Reply::EMPTY;
         };
-        if entry.wait {
-            return b"[3]".to_vec();
-        }
         if entry.offset >= entry.message.len() {
             *inner = None;
             drop(inner);
             self.shared.results.remove(id);
-            return Vec::new();
+            return Reply::EMPTY;
         }
         let end = chunk_end(&entry.message, entry.offset, limit);
         let chunk = entry.message[entry.offset..end].to_vec();
@@ -640,7 +694,7 @@ impl Ext {
             drop(inner);
             self.shared.results.remove(id);
         }
-        chunk
+        Reply::Owned(chunk)
     }
 
     // ------------------------------------------------------------------
@@ -689,7 +743,7 @@ impl Ext {
             result
         } else {
             let id = self.save_result(result);
-            result_handle(id)
+            Reply::Handle(id).into_vec()
         }
     }
 
@@ -714,13 +768,13 @@ impl Ext {
         });
     }
 
-    fn async_save_call(&self, input: &[u8]) -> Vec<u8> {
+    fn async_save_call(&self, input: &[u8]) -> Reply {
         let Some((name, data)) = Self::split_protocol(input) else {
             self.logger().info(&format!(
                 "extDB3: Error Invalid Format: {}",
                 String::from_utf8_lossy(input)
             ));
-            return b"[0,\"Error Invalid Format\"]".to_vec();
+            return Reply::Static(b"[0,\"Error Invalid Format\"]");
         };
         let Some(protocol) = self.find_protocol(name) else {
             self.logger().info(&format!(
@@ -728,7 +782,7 @@ impl Ext {
                 String::from_utf8_lossy(name),
                 String::from_utf8_lossy(input)
             ));
-            return b"[0,\"Error Unknown Protocol\"]".to_vec();
+            return Reply::Static(b"[0,\"Error Unknown Protocol\"]");
         };
         let id = self.shared.counter.fetch_add(1, Ordering::Relaxed);
         let cell = ResultCell::pending();
@@ -738,7 +792,7 @@ impl Ext {
             data: data.to_vec(),
             cell: Some(cell),
         });
-        result_handle(id)
+        Reply::Handle(id)
     }
 
     // ------------------------------------------------------------------
@@ -1127,6 +1181,21 @@ impl Ext {
     /// Dispatch one wire input. `limit` is the effective payload capacity
     /// (`outputSize - 1`, as the original decremented once in `main.cpp`).
     pub fn call(&self, input: &[u8], limit: usize) -> Vec<u8> {
+        self.reply(input, limit).into_vec()
+    }
+
+    /// [`Self::call`] without an allocation for constant replies: scripts
+    /// ask for a pending result many times before it is there.
+    pub fn reply(&self, input: &[u8], limit: usize) -> Reply {
+        match input {
+            [b'4', _, id @ ..] if !id.is_empty() => self.get_single(parse_id(id), limit),
+            [b'5', _, id @ ..] if !id.is_empty() => self.get_multi(parse_id(id), limit),
+            [b'2', _, _, ..] => self.async_save_call(input),
+            _ => Reply::Owned(self.dispatch(input, limit)),
+        }
+    }
+
+    fn dispatch(&self, input: &[u8], limit: usize) -> Vec<u8> {
         if input.len() <= 2 {
             self.logger().info(&format!(
                 "extDB3: Invalid Message: {}",
@@ -1139,9 +1208,6 @@ impl Ext {
                 self.oneway_call(input);
                 Vec::new()
             }
-            b'2' => self.async_save_call(input),
-            b'4' => self.get_single(parse_id(&input[2..]), limit),
-            b'5' => self.get_multi(parse_id(&input[2..]), limit),
             b'0' => self.sync_call(input, limit),
             b'9' => self.system_call(input, limit),
             _ => {
@@ -1170,14 +1236,6 @@ fn pin_self(cpu: Option<usize>, logger: &Logger, role: &str) {
             ));
         }
     }
-}
-
-fn result_handle(id: u64) -> Vec<u8> {
-    let mut out = Vec::with_capacity(26);
-    out.extend_from_slice(b"[2,\"");
-    crate::format::push_u64(&mut out, id);
-    out.extend_from_slice(b"\"]");
-    out
 }
 
 fn worker_loop(queue: Arc<JobQueue>, logger: Arc<Logger>, cpu: Option<usize>) {
@@ -1727,6 +1785,15 @@ mod tests {
             b"[0,\"Database Config Error\"]"
         );
         ext.stop();
+    }
+
+    #[test]
+    fn handles_print_like_format() {
+        for id in [0, 1, 9, 10, 12345, u64::MAX - 1, u64::MAX] {
+            let expected = format!("[2,\"{id}\"]");
+            assert_eq!(Reply::Handle(id).into_vec(), expected.as_bytes());
+        }
+        assert_eq!(Reply::EMPTY.into_vec(), b"");
     }
 
     #[test]

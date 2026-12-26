@@ -88,7 +88,20 @@ impl<'a> RawRow<'a> {
         })
     }
 
+    #[inline]
     fn cell(&mut self, index: usize) -> io::Result<RawCell<'a>> {
+        // Nearly every text cell: a length below 251 in one byte.
+        if let (Encoding::Text, Some((&len, rest))) = (&self.encoding, self.buf.0.split_first()) {
+            if len < 0xfb {
+                let (bytes, rest) = rest.split_at_checked(len.into()).ok_or_else(truncated)?;
+                self.buf.0 = rest;
+                return Ok(RawCell::Bytes(bytes));
+            }
+        }
+        self.other_cell(index)
+    }
+
+    fn other_cell(&mut self, index: usize) -> io::Result<RawCell<'a>> {
         let is_null = match self.encoding {
             Encoding::Text => {
                 let is_null = *self.buf.0.first().ok_or_else(truncated)? == 0xfb;
@@ -129,6 +142,7 @@ impl<'a> RawRow<'a> {
 impl<'a> Iterator for RawRow<'a> {
     type Item = io::Result<(ColumnType, RawCell<'a>)>;
 
+    #[inline]
     fn next(&mut self) -> Option<Self::Item> {
         let index = self.index;
         let column_type = self.columns.get(index)?.column_type();

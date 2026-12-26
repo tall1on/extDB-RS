@@ -200,6 +200,15 @@ fn wrap_cow<'a>(data: Cow<'a, [u8]>, quote: u8) -> Cow<'a, [u8]> {
 
 /// Append `v` in decimal without allocating (stack digit buffer).
 pub(crate) fn push_u64(out: &mut Vec<u8>, v: u64) {
+    // Date parts and flags.
+    if v < 10 {
+        out.push(b'0' + v as u8);
+        return;
+    }
+    if v < 100 {
+        out.extend_from_slice(&[b'0' + (v / 10) as u8, b'0' + (v % 10) as u8]);
+        return;
+    }
     let mut buf = [0u8; 20];
     let mut n = v;
     let mut i = buf.len();
@@ -555,6 +564,88 @@ fn parse_leading_u32(bytes: &[u8]) -> Option<u32> {
     Some(v as u32)
 }
 
+/// Value of `N` ASCII digits; `None` if there is anything else.
+fn fixed_digits<const N: usize>(bytes: &[u8; N]) -> Option<i64> {
+    let mut v = 0;
+    for b in bytes {
+        let d = b.wrapping_sub(b'0');
+        if d > 9 {
+            return None;
+        }
+        v = v * 10 + i64::from(d);
+    }
+    Some(v)
+}
+
+/// `YYYY-MM-DD`, the way the server writes every date.
+fn fixed_date(b: &[u8; 10]) -> Option<[i64; 3]> {
+    let [y0, y1, y2, y3, b'-', m0, m1, b'-', d0, d1] = *b else {
+        return None;
+    };
+    Some([
+        fixed_digits(&[y0, y1, y2, y3])?,
+        fixed_digits(&[m0, m1])?,
+        fixed_digits(&[d0, d1])?,
+    ])
+}
+
+/// Fast path of [`parse_date_vals`]; `None` leaves it to the general one.
+fn fixed_date_vals(bytes: &[u8]) -> Option<SmallInts> {
+    Some(match fixed_date(bytes.try_into().ok()?)? {
+        [0, 0, 0] => SmallInts::empty(),
+        date => SmallInts::from_slice(&date),
+    })
+}
+
+/// Fast path of [`parse_datetime_vals`] for `YYYY-MM-DD HH:MM:SS`, with or
+/// without a fraction; `None` leaves it to the general one.
+fn fixed_datetime_vals(bytes: &[u8]) -> Option<SmallInts> {
+    let (date, rest) = bytes.split_first_chunk::<10>()?;
+    let (time, fraction) = rest.split_first_chunk::<9>()?;
+    let [b' ' | b'T', h0, h1, b':', m0, m1, b':', s0, s1] = *time else {
+        return None;
+    };
+    if !matches!(fraction.first(), None | Some(b'.')) {
+        return None;
+    }
+    let [y, m, d] = fixed_date(date)?;
+    let h = fixed_digits(&[h0, h1])?;
+    let mi = fixed_digits(&[m0, m1])?;
+    let s = fixed_digits(&[s0, s1])?;
+    Some(if (y, m, d) == (0, 0, 0) {
+        SmallInts::empty()
+    } else {
+        SmallInts::from_slice(&[y, m, d, h, mi, s])
+    })
+}
+
+/// Whether parsing `b` as a float and printing the shortest text for it
+/// gives `b` again, so that it can be copied. True for plain decimals of up
+/// to `digits` significant digits (15 for `f64`, 6 for `f32`): no two of
+/// them share a float, so none has a shorter text. May say no needlessly.
+fn is_shortest_decimal(b: &[u8], digits: usize) -> bool {
+    let b = b.strip_prefix(b"-").unwrap_or(b);
+    // The length keeps the value far away from the subnormal range.
+    if b.is_empty() || b.len() > 24 {
+        return false;
+    }
+    let mut point = None;
+    let mut significant = 0;
+    for (i, c) in b.iter().enumerate() {
+        match c {
+            b'0' if significant == 0 => {}
+            b'0'..=b'9' => significant += 1,
+            b'.' if point.is_none() => point = Some(i),
+            _ => return false,
+        }
+    }
+    let whole = point.unwrap_or(b.len());
+    significant <= digits
+        && whole > 0
+        && (whole == 1 || b[0] != b'0')
+        && (point.is_none() || !matches!(b[b.len() - 1], b'0' | b'.'))
+}
+
 fn parse_date_vals(bytes: &[u8]) -> SmallInts {
     let mut it = bytes.split(|b| *b == b'-');
     let (Some(p0), Some(p1), Some(p2)) = (it.next(), it.next(), it.next()) else {
@@ -691,12 +782,18 @@ fn resolve_cell<'a>(col: ColumnType, cell: RawCell<'a>) -> CellRef<'a> {
         RawCell::Int(i) => CellRef::Int(i),
         RawCell::UInt(u) => CellRef::UInt(u),
         RawCell::Bytes(b) => match col {
-            MYSQL_TYPE_DATE | MYSQL_TYPE_NEWDATE => CellRef::Array(parse_date_vals(b)),
+            MYSQL_TYPE_DATE | MYSQL_TYPE_NEWDATE => {
+                CellRef::Array(fixed_date_vals(b).unwrap_or_else(|| parse_date_vals(b)))
+            }
             MYSQL_TYPE_DATETIME
             | MYSQL_TYPE_DATETIME2
             | MYSQL_TYPE_TIMESTAMP
-            | MYSQL_TYPE_TIMESTAMP2 => CellRef::Array(parse_datetime_vals(b)),
+            | MYSQL_TYPE_TIMESTAMP2 => {
+                CellRef::Array(fixed_datetime_vals(b).unwrap_or_else(|| parse_datetime_vals(b)))
+            }
             MYSQL_TYPE_TIME | MYSQL_TYPE_TIME2 => CellRef::Array(parse_time_vals(b)),
+            MYSQL_TYPE_FLOAT if is_shortest_decimal(b, 6) => CellRef::Text(b),
+            MYSQL_TYPE_DOUBLE if is_shortest_decimal(b, 15) => CellRef::Text(b),
             MYSQL_TYPE_FLOAT => match std::str::from_utf8(b)
                 .ok()
                 .and_then(|s| s.parse::<f32>().ok())
@@ -711,6 +808,14 @@ fn resolve_cell<'a>(col: ColumnType, cell: RawCell<'a>) -> CellRef<'a> {
                 Some(f) => CellRef::Double(f),
                 None => CellRef::Text(b),
             },
+            // Digits only, never a NUL.
+            MYSQL_TYPE_TINY
+            | MYSQL_TYPE_SHORT
+            | MYSQL_TYPE_INT24
+            | MYSQL_TYPE_LONG
+            | MYSQL_TYPE_LONGLONG
+            | MYSQL_TYPE_YEAR
+            | MYSQL_TYPE_NEWDECIMAL => CellRef::Text(b),
             // C-string semantics of the original: a cell ends at its first
             // NUL. BIT(1) = 0 is a single NUL byte and becomes `""`; a raw
             // NUL in the reply would cut it off at the FFI boundary.
@@ -975,6 +1080,127 @@ mod tests {
 
     fn opt() -> SqlOption {
         SqlOption::default()
+    }
+
+    /// Small deterministic generator (xorshift) for the comparisons below.
+    fn random(seed: &mut u64) -> u64 {
+        *seed ^= *seed << 13;
+        *seed ^= *seed >> 7;
+        *seed ^= *seed << 17;
+        *seed
+    }
+
+    #[test]
+    fn small_numbers_print_like_std() {
+        for v in (0..2000).chain([u64::MAX, u64::MAX - 1, 10_000_000_000]) {
+            let mut out = Vec::new();
+            push_u64(&mut out, v);
+            assert_eq!(out, v.to_string().as_bytes());
+        }
+        let mut out = Vec::new();
+        push_int_array(&mut out, &[0, 9, 10, 99, 100, -1, -10, i64::MIN]);
+        assert_eq!(out, b"[0,9,10,99,100,-1,-10,-9223372036854775808]");
+    }
+
+    /// The fast path must agree with the general parser on everything it
+    /// accepts, and must accept what servers send.
+    #[test]
+    fn fixed_dates_match_the_general_parser() {
+        let mut seed = 0x9e37_79b9_7f4a_7c15;
+        let base: &[&[u8]] = &[
+            b"2024-02-09 01:02:03",
+            b"2024-02-09T23:59:59.123456",
+            b"0000-00-00 00:00:00",
+            b"0000-00-00 11:12:13",
+            b"2024-00-00 00:00:00",
+            b"2024-02-09",
+            b"0000-00-00",
+        ];
+        for text in base {
+            let hit = fixed_date_vals(text).or_else(|| fixed_datetime_vals(text));
+            assert!(hit.is_some(), "{}", String::from_utf8_lossy(text));
+        }
+        for i in 0..400_000 {
+            let mut text = base[i % base.len()].to_vec();
+            for _ in 0..random(&mut seed) % 4 {
+                let at = random(&mut seed) as usize % text.len();
+                let with = b"0123456789-: T.+x"[random(&mut seed) as usize % 17];
+                match random(&mut seed) % 4 {
+                    0 => text.insert(at, with),
+                    1 if text.len() > 1 => drop(text.remove(at)),
+                    _ => text[at] = with,
+                }
+            }
+            let shown = String::from_utf8_lossy(&text);
+            if let Some(fast) = fixed_date_vals(&text) {
+                assert_eq!(
+                    fast.as_slice(),
+                    parse_date_vals(&text).as_slice(),
+                    "{shown}"
+                );
+            }
+            if let Some(fast) = fixed_datetime_vals(&text) {
+                let general = parse_datetime_vals(&text);
+                assert_eq!(fast.as_slice(), general.as_slice(), "{shown}");
+            }
+        }
+    }
+
+    /// Copied float text must be what parsing and printing would give.
+    #[test]
+    fn copied_floats_match_parse_and_print() {
+        fn check(text: &str) {
+            if is_shortest_decimal(text.as_bytes(), 15) {
+                assert_eq!(text.parse::<f64>().unwrap().to_string(), text);
+            }
+            if is_shortest_decimal(text.as_bytes(), 6) {
+                assert_eq!(text.parse::<f32>().unwrap().to_string(), text);
+            }
+        }
+        for text in ["0", "-0", "1", "0.873", "-12.5", "100", "123456789012.345"] {
+            assert!(is_shortest_decimal(text.as_bytes(), 15), "{text}");
+            check(text);
+        }
+        for text in [
+            "",
+            "-",
+            ".",
+            "-.5",
+            ".5",
+            "1.",
+            "1.0",
+            "0.10",
+            "007",
+            "00",
+            "+1",
+            "1e5",
+            "5.4e-18",
+            "nan",
+            "inf",
+            "1.2.3",
+            " 1",
+            "1 ",
+            "1234567890.123456",
+            "0.1\0",
+        ] {
+            assert!(!is_shortest_decimal(text.as_bytes(), 15), "{text}");
+        }
+        assert!(is_shortest_decimal(b"1234.57", 6));
+        assert!(!is_shortest_decimal(b"1234.567", 6));
+        let mut seed = 0x2545_f491_4f6c_dd1d;
+        for _ in 0..400_000 {
+            let digits = random(&mut seed) % 10u64.pow(1 + (random(&mut seed) % 16) as u32);
+            let mut text = digits.to_string();
+            let zeros = (random(&mut seed) % 8) as usize;
+            if random(&mut seed).is_multiple_of(4) {
+                text = format!("0.{}{text}", "0".repeat(zeros));
+            } else {
+                text.insert(random(&mut seed) as usize % text.len() + 1, '.');
+            }
+            check(&text);
+            check(&format!("-{text}"));
+            check(text.trim_end_matches('.'));
+        }
     }
 
     #[test]

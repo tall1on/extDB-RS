@@ -123,7 +123,7 @@ impl Stream {
         builder.user_timeout(tcp_user_timeout);
         builder
             .connect()
-            .map(|stream| Stream::TcpStream(TcpStream::Insecure(BufStream::new(stream))))
+            .map(|stream| Stream::TcpStream(TcpStream::Insecure(stream)))
             .map_err(|err| {
                 if err.kind() == io::ErrorKind::TimedOut {
                     DriverError(ConnectTimeout)
@@ -168,7 +168,10 @@ pub enum TcpStream {
     Secure(BufStream<native_tls::TlsStream<net::TcpStream>>),
     #[cfg(feature = "rustls")]
     Secure(BufStream<Box<rustls::StreamOwned<rustls::ClientConnection, net::TcpStream>>>),
-    Insecure(BufStream<net::TcpStream>),
+    // extDB-RS patch: not in a `BufStream`. `MySyncFramed` buffers both
+    // directions already; a second pair of 8 KiB buffers per connection only
+    // adds a copy.
+    Insecure(net::TcpStream),
 }
 
 #[cfg(unix)]
@@ -179,7 +182,7 @@ impl AsRawFd for TcpStream {
             TcpStream::Secure(stream) => stream.get_ref().get_ref().as_raw_fd(),
             #[cfg(feature = "rustls")]
             TcpStream::Secure(stream) => stream.get_ref().get_ref().as_raw_fd(),
-            TcpStream::Insecure(stream) => stream.get_ref().as_raw_fd(),
+            TcpStream::Insecure(stream) => stream.as_raw_fd(),
         }
     }
 }

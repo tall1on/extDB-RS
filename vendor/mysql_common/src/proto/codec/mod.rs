@@ -383,6 +383,34 @@ impl PacketCodec {
         self.inner.decode(src, dst, self.max_allowed_packet)
     }
 
+    /// extDB-RS patch: length of the packet at the start of `src`, if it can
+    /// be read in place: complete, in one chunk and not compressed. Changes
+    /// nothing. For anything else, errors included, use [`Self::decode`].
+    pub fn peek(&self, src: &[u8]) -> Option<usize> {
+        let PacketCodecInner::Plain(ref codec) = self.inner else {
+            return None;
+        };
+        if src.len() < 4 {
+            return None;
+        }
+        let len = LittleEndian::read_u24(src) as usize;
+        let usable = src.len() - 4 >= len
+            && src[3] == codec.seq_id
+            && (1..MAX_PAYLOAD_LEN).contains(&len)
+            && len <= self.max_allowed_packet;
+        // A half-read chunk is fine as long as it is this one: `decode`
+        // leaves its header in `src` until the chunk is complete.
+        usable.then_some(len)
+    }
+
+    /// extDB-RS patch: the packet found by [`Self::peek`] was consumed.
+    pub fn skip_peeked(&mut self) {
+        if let PacketCodecInner::Plain(ref mut codec) = self.inner {
+            codec.seq_id = codec.seq_id.wrapping_add(1);
+            codec.chunk_decoder = ChunkDecoder::Idle;
+        }
+    }
+
     /// Will encode packets into `dst`.
     pub fn encode<T: Buf>(
         &mut self,

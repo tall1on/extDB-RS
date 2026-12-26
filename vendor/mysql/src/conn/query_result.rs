@@ -363,19 +363,18 @@ impl<T: crate::prelude::Protocol> ResultSet<'_, '_, '_, '_, T> {
             }
         };
         loop {
-            match result.conn.next_row_packet() {
-                Ok(Some(packet)) => {
-                    let outcome = match T::raw_row(&cols, &packet) {
-                        Ok(row) => on_row(row),
-                        Err(e) => {
-                            result.state = InSet(cols);
-                            return Err(e.into());
-                        }
-                    };
-                    if let Err(e) = outcome {
-                        result.state = InSet(cols);
-                        return Ok(Err(e));
-                    }
+            let visited = result
+                .conn
+                .visit_row_packet(|packet| T::raw_row(&cols, packet).map(&mut on_row));
+            match visited {
+                Ok(Some(Ok(Ok(())))) => {}
+                Ok(Some(Ok(Err(e)))) => {
+                    result.state = InSet(cols);
+                    return Ok(Err(e));
+                }
+                Ok(Some(Err(e))) => {
+                    result.state = InSet(cols);
+                    return Err(e.into());
                 }
                 Ok(None) => {
                     result.handle_next();

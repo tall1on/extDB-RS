@@ -11,7 +11,9 @@ use std::{cell::RefCell, mem::take, ops::Deref, sync::OnceLock};
 
 /// A packet and the one being read next to it are the most a thread holds.
 const BUFFERS_PER_THREAD: usize = 2;
-const DEFAULT_MYSQL_BUFFER_SIZE_CAP: usize = 4 * 1024 * 1024;
+/// Upstream keeps up to 4 MiB, here that would be per worker thread. Larger
+/// packets are rare: rows that fit the read buffer do not come through here.
+const DEFAULT_MYSQL_BUFFER_SIZE_CAP: usize = 64 * 1024;
 
 thread_local! {
     static FREE: RefCell<Vec<Vec<u8>>> = const { RefCell::new(Vec::new()) };

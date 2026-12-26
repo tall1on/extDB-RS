@@ -1,6 +1,6 @@
 [package]
 name = "extdb3-rs"
-version = "0.5.2"
+version = "0.5.3"
 edition = "2021"
 description = "extDB-RS: pure-Rust drop-in rebuild of extDB3 (Arma extension)"
 license = "GPL-3.0-or-later"
@@ -24,11 +24,14 @@ test-app = []
 # upstream's 2 x 4 MiB preallocation retained for the connection lifetime
 # (and oversized buffers shrink back after use); column definitions no
 # longer copy their five name strings (only type/flags are ever read);
+# complete packets can be read in place; server version and public key are
+# parsed without the regex engine (160 KiB of memory, half of the DLL);
 # connections never enable multi-statement queries (SQL injection).
 #
 # Vendored mysql with extDB-RS patches (see vendor/mysql): rows can be read
 # borrowed from their packet (`for_each_raw_row`), and packet buffers are
-# reused per thread instead of through one shared queue.
+# reused per thread instead of through one shared queue; plain TCP streams
+# have no second pair of buffers.
 [patch.crates-io]
 mysql = { path = "vendor/mysql" }
 mysql_common = { path = "vendor/mysql_common" }

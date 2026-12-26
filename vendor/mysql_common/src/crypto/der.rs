@@ -8,7 +8,6 @@
 
 use base64::{Engine, engine::general_purpose::STANDARD};
 use num_bigint::BigUint;
-use regex::bytes::Regex;
 use std::mem::size_of;
 
 /// Type of a der-encoded public key.
@@ -18,31 +17,34 @@ pub enum PubKeyFileType {
     Pkcs8,
 }
 
+/// extDB-RS patch (was a regex): the text between `begin` and `end`, which
+/// must not contain a `-`.
+fn pem_body<'a>(pem: &'a [u8], begin: &[u8], end: &[u8]) -> Option<&'a [u8]> {
+    (0..pem.len()).find_map(|i| {
+        let rest = pem[i..].strip_prefix(begin)?;
+        let (body, tail) = rest.split_at(rest.iter().position(|b| *b == b'-')?);
+        tail.starts_with(end).then_some(body)
+    })
+}
+
 /// Converts pem encoded RSA public key to der.
 pub fn pem_to_der(pem: impl AsRef<[u8]>) -> (Vec<u8>, PubKeyFileType) {
-    let pkcs1_re = Regex::new(
-        "-----BEGIN RSA PUBLIC KEY-----\
-         ([^-]*)\
-         -----END RSA PUBLIC KEY-----",
+    let pem = pem.as_ref();
+    let (pem_body, key_file_type) = pem_body(
+        pem,
+        b"-----BEGIN RSA PUBLIC KEY-----",
+        b"-----END RSA PUBLIC KEY-----",
     )
-    .unwrap();
-    let pkcs8_re = Regex::new(
-        "-----BEGIN PUBLIC KEY-----\
-         ([^-]*)\
-         -----END PUBLIC KEY-----",
-    )
-    .unwrap();
-
-    let (captures, key_file_type) = pkcs1_re
-        .captures(pem.as_ref())
-        .map(|captures| (captures, PubKeyFileType::Pkcs1))
-        .unwrap_or_else(|| {
-            pkcs8_re
-                .captures(pem.as_ref())
-                .map(|captures| (captures, PubKeyFileType::Pkcs8))
-                .expect("valid PEM is mandatory here")
-        });
-    let pem_body = captures.get(1).unwrap().as_bytes();
+    .map(|body| (body, PubKeyFileType::Pkcs1))
+    .or_else(|| {
+        pem_body(
+            pem,
+            b"-----BEGIN PUBLIC KEY-----",
+            b"-----END PUBLIC KEY-----",
+        )
+        .map(|body| (body, PubKeyFileType::Pkcs8))
+    })
+    .expect("valid PEM is mandatory here");
     let pem_body = pem_body
         .iter()
         .filter(|x| !b" \n\t\r\x0b\x0c".contains(x))

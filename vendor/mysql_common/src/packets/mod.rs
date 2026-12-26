@@ -6,9 +6,7 @@
 // option. All files in the project carrying such notice may not be copied,
 // modified, or distributed except according to those terms.
 
-use btoi::btoi;
 use bytes::BufMut;
-use regex::bytes::Regex;
 use uuid::Uuid;
 
 use std::{
@@ -20,7 +18,6 @@ use std::{
     marker::PhantomData,
     mem,
     str::FromStr,
-    sync::LazyLock, // extDB-RS patch: `Arc` import dropped (no longer used)
 };
 
 use crate::{
@@ -53,10 +50,27 @@ use crate::{
 
 use self::session_state_change::SessionStateChange;
 
-static MARIADB_VERSION_RE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"^(?:5.5.5-)?(\d{1,2})\.(\d{1,2})\.(\d{1,3})-MariaDB").unwrap());
-static VERSION_RE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"^(\d{1,2})\.(\d{1,2})\.(\d{1,3})(.*)").unwrap());
+/// extDB-RS patch: `major.minor.patch` at the start of `s` (at most 2, 2 and
+/// 3 digits) and what follows it. Upstream used the regex engine, which kept
+/// 160 KiB of memory for this alone.
+fn split_version(s: &[u8]) -> Option<((u16, u16, u16), &[u8])> {
+    fn number(s: &[u8], max_digits: usize) -> Option<(u16, &[u8])> {
+        let digits = s
+            .iter()
+            .take(max_digits)
+            .take_while(|b| b.is_ascii_digit())
+            .count();
+        let (number, rest) = s.split_at(digits);
+        let value = number
+            .iter()
+            .fold(0, |v, b| v * 10 + u16::from(b - b'0'));
+        (digits > 0).then_some((value, rest))
+    }
+    let (major, s) = number(s, 2)?;
+    let (minor, s) = number(s.strip_prefix(b".")?, 2)?;
+    let (patch, s) = number(s.strip_prefix(b".")?, 3)?;
+    Some(((major, minor, patch), s))
+}
 
 macro_rules! define_header {
     ($name:ident, $err:ident($msg:literal), $val:literal) => {
@@ -120,6 +134,8 @@ define_const!(
 );
 
 /// Dynamically-sized column metadata — a part of the [`Column`] packet.
+///
+/// extDB-RS patch: never read from the wire, see `Column::deserialize`.
 #[derive(Debug, Default, Clone, Eq, PartialEq)]
 struct ColumnMeta<'a> {
     schema: RawBytes<'a, LenEnc>,
@@ -127,90 +143,6 @@ struct ColumnMeta<'a> {
     org_table: RawBytes<'a, LenEnc>,
     name: RawBytes<'a, LenEnc>,
     org_name: RawBytes<'a, LenEnc>,
-}
-
-impl ColumnMeta<'_> {
-    // extDB-RS patch: retained for API completeness; `Column::deserialize`
-    // no longer calls it (see the note there).
-    #[allow(dead_code)]
-    pub fn into_owned(self) -> ColumnMeta<'static> {
-        ColumnMeta {
-            schema: self.schema.into_owned(),
-            table: self.table.into_owned(),
-            org_table: self.org_table.into_owned(),
-            name: self.name.into_owned(),
-            org_name: self.org_name.into_owned(),
-        }
-    }
-
-    /// Returns the value of the [`ColumnMeta::schema`] field as a byte slice.
-    pub fn schema_ref(&self) -> &[u8] {
-        self.schema.as_bytes()
-    }
-
-    /// Returns the value of the [`ColumnMeta::schema`] field as a string (lossy converted).
-    pub fn schema_str(&self) -> Cow<'_, str> {
-        String::from_utf8_lossy(self.schema_ref())
-    }
-
-    /// Returns the value of the [`ColumnMeta::table`] field as a byte slice.
-    pub fn table_ref(&self) -> &[u8] {
-        self.table.as_bytes()
-    }
-
-    /// Returns the value of the [`ColumnMeta::table`] field as a string (lossy converted).
-    pub fn table_str(&self) -> Cow<'_, str> {
-        String::from_utf8_lossy(self.table_ref())
-    }
-
-    /// Returns the value of the [`ColumnMeta::org_table`] field as a byte slice.
-    ///
-    /// "org_table" is for original table name.
-    pub fn org_table_ref(&self) -> &[u8] {
-        self.org_table.as_bytes()
-    }
-
-    /// Returns the value of the [`ColumnMeta::org_table`] field as a string (lossy converted).
-    pub fn org_table_str(&self) -> Cow<'_, str> {
-        String::from_utf8_lossy(self.org_table_ref())
-    }
-
-    /// Returns the value of the [`ColumnMeta::name`] field as a byte slice.
-    pub fn name_ref(&self) -> &[u8] {
-        self.name.as_bytes()
-    }
-
-    /// Returns the value of the [`ColumnMeta::name`] field as a string (lossy converted).
-    pub fn name_str(&self) -> Cow<'_, str> {
-        String::from_utf8_lossy(self.name_ref())
-    }
-
-    /// Returns the value of the [`ColumnMeta::org_name`] field as a byte slice.
-    ///
-    /// "org_name" is for original column name.
-    pub fn org_name_ref(&self) -> &[u8] {
-        self.org_name.as_bytes()
-    }
-
-    /// Returns value of the [`ColumnMeta::org_name`] field as a string (lossy converted).
-    pub fn org_name_str(&self) -> Cow<'_, str> {
-        String::from_utf8_lossy(self.org_name_ref())
-    }
-}
-
-impl<'de> MyDeserialize<'de> for ColumnMeta<'de> {
-    const SIZE: Option<usize> = None;
-    type Ctx = ();
-
-    fn deserialize(_ctx: Self::Ctx, buf: &mut ParseBuf<'de>) -> io::Result<Self> {
-        Ok(Self {
-            schema: buf.parse_unchecked(())?,
-            table: buf.parse_unchecked(())?,
-            org_table: buf.parse_unchecked(())?,
-            name: buf.parse_unchecked(())?,
-            org_name: buf.parse_unchecked(())?,
-        })
-    }
 }
 
 impl MySerialize for ColumnMeta<'_> {
@@ -227,10 +159,10 @@ impl MySerialize for ColumnMeta<'_> {
 #[derive(Debug, Clone, Eq, PartialEq)]
 pub struct Column {
     catalog: ColumnDefinitionCatalog,
-    // extDB-RS patch: inline (was `Arc<ColumnMeta<'static>>`) — see the
-    // deserialize note below. Removes one heap allocation and an atomic
-    // refcount per column definition.
-    meta: ColumnMeta<'static>,
+    // extDB-RS patch: `None` for every column read from the wire (was
+    // `Arc<ColumnMeta<'static>>`), see the deserialize note below. A column
+    // takes 24 bytes this way and needs no heap allocation.
+    meta: Option<Box<ColumnMeta<'static>>>,
     fixed_length_fields_len: FixedLengthFieldsLen,
     column_length: RawInt<LeU32>,
     character_set: RawInt<LeU16>,
@@ -247,20 +179,21 @@ impl<'de> MyDeserialize<'de> for Column {
 
     fn deserialize((): Self::Ctx, buf: &mut ParseBuf<'de>) -> io::Result<Self> {
         let catalog = buf.parse(())?;
-        // extDB-RS patch: parse (bounds-check + advance) but DISCARD the
-        // five lenenc strings instead of copying them into owned storage.
-        // Upstream's `into_owned()` performed up to 5 heap copies per
-        // column per query (text queries and binary executes both
-        // re-send column definitions), yet extDB-RS only ever reads
-        // `column_type`/`flags` from a `Column`. Stored names therefore
-        // read as empty; `Column::with_*` can still set them explicitly.
-        let _discarded_meta = buf.parse::<ColumnMeta<'_>>(())?;
-        let meta = ColumnMeta::default();
+        // extDB-RS patch: skip the five names (schema, table, org_table,
+        // name, org_name) instead of storing them. The server sends them
+        // with every result set, but extDB-RS only ever reads
+        // `column_type`/`flags`. Stored names therefore read as empty;
+        // `Column::with_*` can still set them explicitly.
+        for _ in 0..5 {
+            buf.checked_eat_lenenc_str().ok_or_else(|| {
+                io::Error::new(io::ErrorKind::UnexpectedEof, "truncated column definition")
+            })?;
+        }
         let mut buf: ParseBuf<'_> = buf.parse(13)?;
 
         Ok(Column {
             catalog,
-            meta,
+            meta: None,
             fixed_length_fields_len: buf.parse_unchecked(())?,
             character_set: buf.parse_unchecked(())?,
             column_length: buf.parse_unchecked(())?,
@@ -275,7 +208,10 @@ impl<'de> MyDeserialize<'de> for Column {
 impl MySerialize for Column {
     fn serialize(&self, buf: &mut Vec<u8>) {
         self.catalog.serialize(&mut *buf);
-        self.meta.serialize(&mut *buf);
+        match self.meta {
+            Some(ref meta) => meta.serialize(&mut *buf),
+            None => buf.extend_from_slice(&[0; 5]), // five empty names
+        }
         self.fixed_length_fields_len.serialize(&mut *buf);
         self.column_length.serialize(&mut *buf);
         self.character_set.serialize(&mut *buf);
@@ -290,7 +226,7 @@ impl Column {
     pub fn new(column_type: ColumnType) -> Self {
         Self {
             catalog: Default::default(),
-            meta: Default::default(),
+            meta: None,
             fixed_length_fields_len: Default::default(),
             column_length: Default::default(),
             character_set: Default::default(),
@@ -301,28 +237,32 @@ impl Column {
         }
     }
 
+    fn meta_mut(&mut self) -> &mut ColumnMeta<'static> {
+        self.meta.get_or_insert_with(Default::default)
+    }
+
     pub fn with_schema(mut self, schema: &[u8]) -> Self {
-        self.meta.schema = RawBytes::new(schema).into_owned();
+        self.meta_mut().schema = RawBytes::new(schema).into_owned();
         self
     }
 
     pub fn with_table(mut self, table: &[u8]) -> Self {
-        self.meta.table = RawBytes::new(table).into_owned();
+        self.meta_mut().table = RawBytes::new(table).into_owned();
         self
     }
 
     pub fn with_org_table(mut self, org_table: &[u8]) -> Self {
-        self.meta.org_table = RawBytes::new(org_table).into_owned();
+        self.meta_mut().org_table = RawBytes::new(org_table).into_owned();
         self
     }
 
     pub fn with_name(mut self, name: &[u8]) -> Self {
-        self.meta.name = RawBytes::new(name).into_owned();
+        self.meta_mut().name = RawBytes::new(name).into_owned();
         self
     }
 
     pub fn with_org_name(mut self, org_name: &[u8]) -> Self {
-        self.meta.org_name = RawBytes::new(org_name).into_owned();
+        self.meta_mut().org_name = RawBytes::new(org_name).into_owned();
         self
     }
 
@@ -382,25 +322,25 @@ impl Column {
     /// Returns value of the schema field of a column packet as a byte slice.
     #[inline(always)]
     pub fn schema_ref(&self) -> &[u8] {
-        self.meta.schema_ref()
+        self.meta.as_ref().map_or(&[], |m| m.schema.as_bytes())
     }
 
     /// Returns value of the schema field of a column packet as a string (lossy converted).
     #[inline(always)]
     pub fn schema_str(&self) -> Cow<'_, str> {
-        self.meta.schema_str()
+        String::from_utf8_lossy(self.schema_ref())
     }
 
     /// Returns value of the table field of a column packet as a byte slice.
     #[inline(always)]
     pub fn table_ref(&self) -> &[u8] {
-        self.meta.table_ref()
+        self.meta.as_ref().map_or(&[], |m| m.table.as_bytes())
     }
 
     /// Returns value of the table field of a column packet as a string (lossy converted).
     #[inline(always)]
     pub fn table_str(&self) -> Cow<'_, str> {
-        self.meta.table_str()
+        String::from_utf8_lossy(self.table_ref())
     }
 
     /// Returns value of the org_table field of a column packet as a byte slice.
@@ -408,25 +348,25 @@ impl Column {
     /// "org_table" is for original table name.
     #[inline(always)]
     pub fn org_table_ref(&self) -> &[u8] {
-        self.meta.org_table_ref()
+        self.meta.as_ref().map_or(&[], |m| m.org_table.as_bytes())
     }
 
     /// Returns value of the org_table field of a column packet as a string (lossy converted).
     #[inline(always)]
     pub fn org_table_str(&self) -> Cow<'_, str> {
-        self.meta.org_table_str()
+        String::from_utf8_lossy(self.org_table_ref())
     }
 
     /// Returns value of the name field of a column packet as a byte slice.
     #[inline(always)]
     pub fn name_ref(&self) -> &[u8] {
-        self.meta.name_ref()
+        self.meta.as_ref().map_or(&[], |m| m.name.as_bytes())
     }
 
     /// Returns value of the name field of a column packet as a string (lossy converted).
     #[inline(always)]
     pub fn name_str(&self) -> Cow<'_, str> {
-        self.meta.name_str()
+        String::from_utf8_lossy(self.name_ref())
     }
 
     /// Returns value of the org_name field of a column packet as a byte slice.
@@ -434,13 +374,13 @@ impl Column {
     /// "org_name" is for original column name.
     #[inline(always)]
     pub fn org_name_ref(&self) -> &[u8] {
-        self.meta.org_name_ref()
+        self.meta.as_ref().map_or(&[], |m| m.org_name.as_bytes())
     }
 
     /// Returns value of the org_name field of a column packet as a string (lossy converted).
     #[inline(always)]
     pub fn org_name_str(&self) -> Cow<'_, str> {
-        self.meta.org_name_str()
+        String::from_utf8_lossy(self.org_name_ref())
     }
 }
 
@@ -1896,30 +1836,17 @@ impl<'a> HandshakePacket<'a> {
     ///
     /// Will parse first \d+.\d+.\d+ of a server version string (if any).
     pub fn server_version_parsed(&self) -> Option<(u16, u16, u16)> {
-        VERSION_RE
-            .captures(self.server_version_ref())
-            .map(|captures| {
-                // Should not panic because validated with regex
-                (
-                    btoi::<u16>(captures.get(1).unwrap().as_bytes()).unwrap(),
-                    btoi::<u16>(captures.get(2).unwrap().as_bytes()).unwrap(),
-                    btoi::<u16>(captures.get(3).unwrap().as_bytes()).unwrap(),
-                )
-            })
+        split_version(self.server_version_ref()).map(|(version, _)| version)
     }
 
     /// Parsed mariadb server version.
     pub fn maria_db_server_version_parsed(&self) -> Option<(u16, u16, u16)> {
-        MARIADB_VERSION_RE
-            .captures(self.server_version_ref())
-            .map(|captures| {
-                // Should not panic because validated with regex
-                (
-                    btoi::<u16>(captures.get(1).unwrap().as_bytes()).unwrap(),
-                    btoi::<u16>(captures.get(2).unwrap().as_bytes()).unwrap(),
-                    btoi::<u16>(captures.get(3).unwrap().as_bytes()).unwrap(),
-                )
-            })
+        // MariaDB 10+ puts `5.5.5-` in front for old replication clients.
+        let version = self.server_version_ref();
+        let version = version.strip_prefix(b"5.5.5-").unwrap_or(version);
+        split_version(version)
+            .filter(|(_, rest)| rest.starts_with(b"-MariaDB"))
+            .map(|(version, _)| version)
     }
 
     /// Value of the connection_id field of an initial handshake packet.

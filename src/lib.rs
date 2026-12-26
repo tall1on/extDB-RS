@@ -215,15 +215,17 @@ pub extern "C" fn RVExtension(output: *mut c_char, output_size: c_int, function:
         return;
     }
     // SAFETY: Arma guarantees a NUL-terminated input string, valid for the
-    // call duration. Borrowed zero-copy: `Ext::call` copies only for queued
+    // call duration. Borrowed zero-copy: `Ext::reply` copies only for queued
     // async jobs, which own their data.
     let input = unsafe { CStr::from_ptr(function) }.to_bytes();
     let limit = (output_size - 1) as usize;
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        global_ext().call(input, limit)
+        global_ext().reply(input, limit)
     }))
-    .unwrap_or_else(|_| b"[0,\"Error extDB3Exception Exception\"]".to_vec());
-    write_output(output, output_size, &result);
+    .unwrap_or(ext::Reply::Static(
+        b"[0,\"Error extDB3Exception Exception\"]",
+    ));
+    result.with_bytes(|bytes| write_output(output, output_size, bytes));
 }
 
 /// Called once by Arma when it loads the extension; the text only goes to

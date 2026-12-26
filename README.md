@@ -39,9 +39,9 @@ path over plaintext TCP — no TLS, no server flags).
    `addons/extdb3.pbo` unchanged.
 4. Start the server.
 
-### ⚠️ `9:VERSION` returns `"0.5.2"` — fix your SQF version gate
+### ⚠️ `9:VERSION` returns `"0.5.3"` — fix your SQF version gate
 
-extDB-RS reports version `0.5.2`. The bundled PBO only
+extDB-RS reports version `0.5.3`. The bundled PBO only
 checks that the reply is non-empty, so the addon loads fine — **but**
 the community init examples (`init_sql_example.sqf` /
 `init_sql_custom_example.sqf`) and frameworks in the Altis Life family
@@ -161,7 +161,7 @@ bool-conversion directionality, positional OUTPUT options…).
 3. `LOCAL_TIME`/`UTC_TIME` offset arrays apply only the selected
    component (original switch fell through cumulatively).
 4. `UPTIME2` works unlocked too.
-5. `9:VERSION` → `"0.5.2"` (see warning above).
+5. `9:VERSION` → `"0.5.3"` (see warning above).
 6. A lost database connection is replaced for all pooled connections at
    once, and the statement that noticed it is repeated once.
 7. SQL_CUSTOM text mode: `null` input emits SQL `NULL` (was a bare

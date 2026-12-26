@@ -41,6 +41,8 @@ macro_rules! with_interrupt {
 /// extDB-RS patch: buffer size of an idle connection, and the most one read
 /// asks for until a result turns out to be larger.
 const SMALL_BUF: usize = 8 * 1024;
+/// extDB-RS patch: least room for a read behind an incomplete packet.
+const MIN_READ: usize = 1024;
 /// extDB-RS patch: size of one read while a large result comes in.
 const LARGE_BUF: usize = 64 * 1024;
 
@@ -124,19 +126,31 @@ impl<T> MySyncFramed<T> {
         }
     }
 
+    /// extDB-RS patch: the next packet, borrowed from the read buffer, if it
+    /// is there already and complete. It stays the next packet until
+    /// [`Self::consume_buffered`] is called with its length.
+    pub fn buffered_packet(&self) -> Option<&[u8]> {
+        let len = self.codec.peek(&self.in_buf)?;
+        Some(&self.in_buf[4..4 + len])
+    }
+
+    /// extDB-RS patch: drops the packet returned by [`Self::buffered_packet`].
+    pub fn consume_buffered(&mut self, len: usize) {
+        self.codec.skip_peeked();
+        self.in_buf.advance(4 + len);
+    }
+
     /// extDB-RS patch: makes room for the next read. Moving a consumed
-    /// buffer back to its start needs no allocation, and a read of
-    /// `SMALL_BUF` or more skips the copy through the stream's own buffer.
+    /// buffer back to its start needs no allocation.
     fn reserve_for_read(&mut self) {
         let len = self.in_buf.len();
         let room = if self.large_reads {
             LARGE_BUF.saturating_sub(len)
-        } else if len == 0 {
-            SMALL_BUF
         } else {
-            0
+            SMALL_BUF.saturating_sub(len)
         };
-        self.in_buf.reserve(room.max(1));
+        // Never ask for a few bytes only: each read is a system call.
+        self.in_buf.reserve(room.max(MIN_READ));
     }
 }
 
@@ -228,7 +242,7 @@ where
                             Ok(0) => self.eof = true,
                             Ok(x) => {
                                 self.in_buf.advance_mut(x);
-                                if x == room && x >= SMALL_BUF {
+                                if x == room && self.in_buf.len() >= SMALL_BUF {
                                     self.large_reads = true;
                                 }
                             }

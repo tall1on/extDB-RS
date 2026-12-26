@@ -8,6 +8,8 @@
 use crate::format::{append_sql_cell, format_sql_cell};
 use mysql::consts::{ColumnFlags, ColumnType};
 use mysql::{Column, RawCell, RawRow, Value};
+use mysql_common::io::ParseBuf;
+use mysql_common::packets::HandshakePacket;
 use mysql_common::proto::sync_framed::MySyncFramed;
 use std::io::{ErrorKind, Read, Write};
 
@@ -271,6 +273,152 @@ fn packets_survive_every_buffer_boundary() {
                 stream.end_of_result();
             }
         }
+    }
+}
+
+/// Rows are read from the buffer in place where possible; the caller falls
+/// back to `next_packet` for everything else.
+#[test]
+fn buffered_and_copied_packets_mix() {
+    let sizes: Vec<usize> = [5, 0, 300]
+        .into_iter()
+        .chain(SMALL - 10..SMALL + 10)
+        .chain([1, LARGE - 4, LARGE, LARGE + 1, 2, 300_000, 0, 17])
+        .chain([100; 300]) // sequence id wraps around
+        .collect();
+    for chunk in [1, 7, 1000, SMALL, LARGE, usize::MAX] {
+        for every in [1, 2, 3] {
+            let mut stream = MySyncFramed::new(Server::new(chunk));
+            for (i, size) in sizes.iter().enumerate() {
+                stream.get_mut().packet(&vec![i as u8; *size]);
+            }
+            let mut in_place = 0;
+            for (i, size) in sizes.iter().enumerate() {
+                let expected = vec![i as u8; *size];
+                let buffered = stream.buffered_packet().map(<[u8]>::to_vec);
+                match buffered {
+                    Some(packet) if i % every == 0 => {
+                        assert!(packet == expected, "chunk {chunk}, packet {i}");
+                        stream.consume_buffered(packet.len());
+                        in_place += 1;
+                    }
+                    // Looking at a packet must not consume it.
+                    _ => assert!(next(&mut stream) == expected, "chunk {chunk}, packet {i}"),
+                }
+            }
+            assert!(stream.buffered_packet().is_none());
+            assert!(chunk < SMALL || in_place > 50, "{in_place}");
+        }
+    }
+}
+
+/// The version decides how a connection is set up and reset.
+#[test]
+fn server_versions() {
+    type Version = Option<(u16, u16, u16)>;
+    let cases: [(&str, Version, Version); 12] = [
+        ("8.4.3", Some((8, 4, 3)), None),
+        ("9.7.4-log", Some((9, 7, 4)), None),
+        ("5.7.44-0ubuntu0.18.04.1", Some((5, 7, 44)), None),
+        ("5.5.5-10.1.29-MariaDB", Some((5, 5, 5)), Some((10, 1, 29))),
+        (
+            "5.5.5-10.11.6-MariaDB-log",
+            Some((5, 5, 5)),
+            Some((10, 11, 6)),
+        ),
+        ("11.4.2-MariaDB-ubu2404", Some((11, 4, 2)), Some((11, 4, 2))),
+        ("8.0.36-28", Some((8, 0, 36)), None),
+        ("8.0.1234", Some((8, 0, 123)), None),
+        ("8.0", None, None),
+        ("8.0.", None, None),
+        ("100.1.1", None, None),
+        ("", None, None),
+    ];
+    for (text, server, mariadb) in cases {
+        let mut packet = vec![0x0a];
+        packet.extend_from_slice(text.as_bytes());
+        packet.extend_from_slice(&[0, 1, 0, 0, 0]); // end of text, connection id
+        packet.extend_from_slice(&[b'x'; 8]); // scramble
+        packet.extend_from_slice(&[0; 32]); // no capabilities
+        let packet: HandshakePacket<'_> = ParseBuf(&packet).parse(()).unwrap();
+        assert_eq!(packet.server_version_parsed(), server, "{text}");
+        assert_eq!(packet.maria_db_server_version_parsed(), mariadb, "{text}");
+    }
+}
+
+/// The key a MySQL 8+ server sends for `caching_sha2_password` logins.
+#[test]
+fn server_public_keys() {
+    use mysql_common::crypto::der::{pem_to_der, PubKeyFileType};
+    let key = |kind: &str, body: &str| {
+        format!("-----BEGIN {kind}-----\n{body}\n-----END {kind}-----\n").into_bytes()
+    };
+    let pkcs8 = key("PUBLIC KEY", "AQID\r\nBAUG");
+    assert_eq!(
+        pem_to_der(&pkcs8),
+        (vec![1, 2, 3, 4, 5, 6], PubKeyFileType::Pkcs8)
+    );
+    let pkcs1 = key("RSA PUBLIC KEY", "AQID");
+    assert_eq!(pem_to_der(&pkcs1), (vec![1, 2, 3], PubKeyFileType::Pkcs1));
+    // Text around the key, and an unfinished one before it.
+    let mut noisy = b"\x01-----BEGIN PUBLIC KEY-----AAAA-----BEGIN".to_vec();
+    noisy.extend_from_slice(&pkcs8);
+    noisy.push(0);
+    assert_eq!(pem_to_der(&noisy).0, [1, 2, 3, 4, 5, 6]);
+}
+
+/// There is no second buffer behind the framed stream: a read that asks for
+/// a few bytes would cost a system call for next to nothing.
+#[test]
+fn reads_never_ask_for_a_few_bytes() {
+    for chunk in [700, 1460, SMALL - 1, 9000] {
+        let mut stream = MySyncFramed::new(Server::new(chunk));
+        transfer(&mut stream, 300);
+        let asked = &stream.get_ref().asked;
+        assert!(asked.iter().all(|n| *n >= 1024), "chunk {chunk}: {asked:?}");
+        let least = (300 * 1004usize).div_ceil(chunk);
+        assert!(
+            asked.len() <= least + least / 3 + 2,
+            "chunk {chunk}: {}",
+            asked.len()
+        );
+    }
+}
+
+#[test]
+fn only_complete_packets_in_sequence_are_read_in_place() {
+    let mut stream = MySyncFramed::new(Server::new(usize::MAX));
+    stream.get_mut().packet(b"first");
+    stream.get_mut().packet(b"second");
+    assert!(stream.buffered_packet().is_none(), "nothing was read yet");
+    assert_eq!(next(&mut stream), b"first");
+    assert_eq!(stream.buffered_packet(), Some(&b"second"[..]));
+    // Out of sequence: left to `next_packet`, which reports it.
+    stream.codec_mut().reset_seq_id();
+    assert!(stream.buffered_packet().is_none());
+    assert!(stream.next_packet(&mut Vec::new()).is_err());
+}
+
+/// Every result set brings one definition per column.
+#[test]
+fn column_definitions_are_small_and_skip_the_names() {
+    assert!(std::mem::size_of::<Column>() <= 24);
+    let mut packet = b"\x03def".to_vec();
+    for name in ["schema", "table", "org_table", "", "org_name"] {
+        put_str(&mut packet, name.as_bytes());
+    }
+    // length, charset 33, 255 bytes, VAR_STRING, NOT_NULL, 0 decimals, filler
+    packet.extend_from_slice(&[0x0c, 33, 0, 255, 0, 0, 0, 0xfd, 1, 0, 0, 0, 0]);
+    let column: Column = ParseBuf(&packet).parse(()).unwrap();
+    assert_eq!(column.column_type(), ColumnType::MYSQL_TYPE_VAR_STRING);
+    assert_eq!(column.flags().bits(), 1);
+    assert_eq!((column.character_set(), column.column_length()), (33, 255));
+    assert_eq!(column.org_name_ref(), b"");
+    for len in 0..packet.len() {
+        assert!(
+            ParseBuf(&packet[..len]).parse::<Column>(()).is_err(),
+            "{len}"
+        );
     }
 }
 

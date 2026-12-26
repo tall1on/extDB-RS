@@ -6,7 +6,7 @@
 // option. All files in the project carrying such notice may not be copied,
 // modified, or distributed except according to those terms.
 
-use bytes::{Buf, BufMut};
+use bytes::Buf;
 #[cfg(feature = "binlog")]
 use mysql_common::packets::binlog_request::BinlogRequest;
 use mysql_common::{
@@ -600,6 +600,35 @@ impl Conn {
         self.read_packet().map(drop)
     }
 
+    /// extDB-RS patch: reads one column definition, from the read buffer if
+    /// it is there already.
+    fn read_column(&mut self) -> Result<Column> {
+        let stream = self.stream_mut();
+        if let Some(packet) = stream.buffered_packet() {
+            if packet[0] != 0xff {
+                let len = packet.len();
+                let column = ParseBuf(packet).parse(());
+                stream.consume_buffered(len);
+                return Ok(column?);
+            }
+        }
+        let packet = self.read_packet()?;
+        Ok(ParseBuf(&packet).parse(())?)
+    }
+
+    /// extDB-RS patch: `drop_packet` without the copy if it is buffered.
+    fn skip_packet(&mut self) -> Result<()> {
+        let stream = self.stream_mut();
+        match stream.buffered_packet() {
+            Some(packet) if packet[0] != 0xff => {
+                let len = packet.len();
+                stream.consume_buffered(len);
+                Ok(())
+            }
+            _ => self.drop_packet(),
+        }
+    }
+
     fn write_struct<T: MySerialize>(&mut self, s: &T) -> Result<()> {
         let mut buf = get_buffer();
         s.serialize(buf.as_mut());
@@ -1060,13 +1089,10 @@ impl Conn {
     }
 
     fn write_command(&mut self, cmd: Command, data: &[u8]) -> Result<()> {
-        let mut buf = get_buffer();
-        buf.as_mut().put_u8(cmd as u8);
-        buf.as_mut().extend_from_slice(data);
-
+        // extDB-RS patch: encoded straight into the send buffer.
         self.reset_seq_id();
-        self.0.last_command = buf[0];
-        self.write_packet(&mut &*buf)
+        self.0.last_command = cmd as u8;
+        self.write_packet(&mut Buf::chain(&[cmd as u8][..], data))
     }
 
     fn send_long_data(&mut self, stmt_id: u32, params: &[Value]) -> Result<()> {
@@ -1216,9 +1242,7 @@ impl Conn {
                 {
                     columns.reserve(column_count as usize);
                     for _ in 0..column_count {
-                        let pld = self.read_packet()?;
-                        let column = ParseBuf(&pld).parse(())?;
-                        columns.push(column);
+                        columns.push(self.read_column()?);
                     }
 
                     ResultSetInfo::NonEmptyWithMeta(columns)
@@ -1227,7 +1251,7 @@ impl Conn {
                 };
 
                 // skip eof packet
-                self.drop_packet()?;
+                self.skip_packet()?;
                 self.0.has_results = column_count > 0;
 
                 Ok(output)
@@ -1355,6 +1379,25 @@ impl Conn {
         }
 
         Ok(Some(pld))
+    }
+
+    /// extDB-RS patch: hands the next row packet to `f`, or returns `None`
+    /// after the last one. A packet that is already in the read buffer is
+    /// passed on from there; `next_row_packet` copies it out first.
+    fn visit_row_packet<R>(&mut self, f: impl FnOnce(&[u8]) -> R) -> Result<Option<R>> {
+        if self.0.has_results {
+            let stream = self.stream_mut();
+            if let Some(packet) = stream.buffered_packet() {
+                // 0xff is an error, 0xfe the end of the rows (or a huge cell).
+                if packet[0] < 0xfe {
+                    let len = packet.len();
+                    let result = f(packet);
+                    stream.consume_buffered(len);
+                    return Ok(Some(result));
+                }
+            }
+        }
+        Ok(self.next_row_packet()?.map(|packet| f(&packet)))
     }
 
     /// extDB-RS patch: like `Queryable::prep`, but passes the query on as it

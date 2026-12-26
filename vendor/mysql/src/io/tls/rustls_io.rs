@@ -95,13 +95,9 @@ impl Stream {
         match self {
             Stream::TcpStream(tcp_stream) => match tcp_stream {
                 TcpStream::Insecure(insecure_stream) => {
-                    let inner = insecure_stream
-                        .into_inner()
-                        .map_err(io::Error::from)
-                        .unwrap();
                     let conn =
                         rustls::ClientConnection::new(Arc::new(config), server_name).unwrap();
-                    let secure_stream = rustls::StreamOwned::new(conn, inner);
+                    let secure_stream = rustls::StreamOwned::new(conn, insecure_stream);
                     Ok(Stream::TcpStream(TcpStream::Secure(BufStream::new(
                         Box::new(secure_stream),
                     ))))
