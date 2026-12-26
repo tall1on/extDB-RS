@@ -261,9 +261,66 @@ jobs:
           path: dist/extDB3-v${{ needs.detect.outputs.version }}-${{ matrix.os_label }}-${{ matrix.cpu_label }}.zip
           if-no-files-found: error
 
+  # Same database matrix as build.yml. Runs next to the builds; `release`
+  # needs both, so nothing is published while any database fails.
+  integration:
+    name: integration (${{ matrix.db }})
+    needs: [detect, verify]
+    if: needs.detect.outputs.bumped == 'true'
+    runs-on: ubuntu-22.04
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - db: mysql97
+            port: 13311
+          - db: mysql84
+            port: 13306
+          - db: mysql80
+            port: 13307
+          - db: mysql57
+            port: 13308
+          - db: mariadb114
+            port: 13309
+          - db: mariadb1011
+            port: 13310
+    env:
+      CARGO_TERM_COLOR: always
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6
+        env:
+          GIT_DEFAULT_HASH: sha256
+
+      - name: Set up Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Rust build
+        uses: Swatinem/rust-cache@v2
+        with:
+          prefix-key: integration-${{ matrix.db }}
+          workspaces: ". -> target"
+
+      - name: Start ${{ matrix.db }}
+        run: docker compose --profile ${{ matrix.db }} up -d --wait
+
+      - name: Integration tests
+        env:
+          EXTDB_TEST_DB: "1"
+          EXTDB_TEST_PORT: ${{ matrix.port }}
+          EXTDB_TEST_ROOT_USER: root
+          EXTDB_TEST_ROOT_PASS: rootpw
+        run: cargo test --test integration --locked -- --ignored --nocapture
+
+      - name: Stop ${{ matrix.db }}
+        if: always()
+        run: docker compose --profile ${{ matrix.db }} down -v
+
   release:
     name: Publish release
-    needs: [detect, build]
+    needs: [detect, build, integration]
     if: needs.detect.outputs.bumped == 'true'
     runs-on: ubuntu-22.04
     timeout-minutes: 15
