@@ -23,6 +23,34 @@ fn env_or(key: &str, default: &str) -> String {
     std::env::var(key).unwrap_or_else(|_| default.to_string())
 }
 
+const LIBRARY: &str = if cfg!(windows) {
+    "extdb3.dll"
+} else {
+    "libextdb3.so"
+};
+
+/// Cargo itself tells where the finished library lies: the folders below
+/// `target` differ between its versions, and an older build can lie around.
+fn built_library() -> PathBuf {
+    let mut cargo = Command::new(env!("CARGO"));
+    cargo
+        .args(["build", "--lib", "--locked", "--message-format=json"])
+        .current_dir(env!("CARGO_MANIFEST_DIR"));
+    if !cfg!(debug_assertions) {
+        cargo.arg("--release");
+    }
+    let done = cargo.output().unwrap();
+    let text = String::from_utf8_lossy(&done.stdout);
+    let errors = String::from_utf8_lossy(&done.stderr);
+    assert!(done.status.success(), "{errors}");
+    // File names are the only texts in there that end like this.
+    let path = text
+        .split('"')
+        .rfind(|t| t.ends_with(LIBRARY))
+        .unwrap_or_else(|| panic!("{LIBRARY} is not in the answer of cargo: {errors}"));
+    PathBuf::from(path.replace(r"\\", r"\"))
+}
+
 /// Library with settings beside it in a folder of its own.
 fn folder(tag: &str) -> PathBuf {
     let dir = std::env::temp_dir().join(format!("extdb3rs-{tag}-{}", std::process::id()));
@@ -36,15 +64,8 @@ fn folder(tag: &str) -> PathBuf {
         env_or("EXTDB_TEST_ROOT_PASS", "rootpw"),
     );
     std::fs::write(dir.join("extdb3-conf.ini"), ini).unwrap();
-    let name = if cfg!(windows) {
-        "extdb3.dll"
-    } else {
-        "libextdb3.so"
-    };
-    // Beside this test in target/<profile>/deps, built together with it. The
-    // one a folder higher only comes from `cargo build` and can be an old one.
-    let built = std::env::current_exe().unwrap().with_file_name(name);
-    std::fs::copy(&built, dir.join(name)).unwrap_or_else(|e| panic!("{}: {e}", built.display()));
+    let built = built_library();
+    std::fs::copy(&built, dir.join(LIBRARY)).unwrap_or_else(|e| panic!("{}: {e}", built.display()));
     dir
 }
 
@@ -121,11 +142,6 @@ fn queued_writes_survive() {
         return;
     }
     let dir = folder("unload");
-    let name = if cfg!(windows) {
-        "extdb3.dll"
-    } else {
-        "libextdb3.so"
-    };
     let ext = Ext::new_at_base(&dir);
     let call = |text: &str| String::from_utf8_lossy(&ext.call(text.as_bytes(), 8192)).into_owned();
     assert_eq!(call("9:ADD_DATABASE:TestDB"), "[1]");
@@ -139,7 +155,7 @@ fn queued_writes_survive() {
     }
     let status = Command::new(std::env::current_exe().unwrap())
         .args(["--ignored", "--exact", "child", "--nocapture"])
-        .env("EXTDB_UNLOAD_LIBRARY", dir.join(name))
+        .env("EXTDB_UNLOAD_LIBRARY", dir.join(LIBRARY))
         .status()
         .unwrap();
     let count = call("0:p:SELECT COUNT(*) FROM extdb_unload.rows_test");
