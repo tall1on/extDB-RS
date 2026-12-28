@@ -312,7 +312,7 @@ jobs:
           EXTDB_TEST_PORT: ${{ matrix.port }}
           EXTDB_TEST_ROOT_USER: root
           EXTDB_TEST_ROOT_PASS: rootpw
-        run: cargo test --test integration --locked -- --ignored --nocapture
+        run: cargo test --test integration --test unload --locked -- --ignored --nocapture
 
       - name: Stop ${{ matrix.db }}
         if: always()

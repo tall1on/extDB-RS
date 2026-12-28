@@ -237,7 +237,7 @@ dependencies = [
 
 [[package]]
 name = "extdb3-rs"
-version = "0.5.3"
+version = "0.5.4"
 dependencies = [
  "chrono",
  "libc",

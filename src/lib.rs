@@ -77,14 +77,15 @@ mod ffi_windows {
     use super::MODULE_HANDLE;
     use std::sync::atomic::Ordering;
 
-    /// Store the module handle and shutdown flag ONLY (no work under the
-    /// loader lock). Detach only signals; worker threads are never joined
-    /// here (that would deadlock under the loader lock).
+    /// Attach stores the module handle ONLY (no work under the loader lock).
+    /// Detach finishes the open queries, see [`super::finish`]; worker
+    /// threads are never joined here (that would deadlock under the loader
+    /// lock).
     #[no_mangle]
     pub extern "system" fn DllMain(
         hinst: *mut std::ffi::c_void,
         reason: u32,
-        _reserved: *mut std::ffi::c_void,
+        reserved: *mut std::ffi::c_void,
     ) -> i32 {
         const DLL_PROCESS_ATTACH: u32 = 1;
         const DLL_PROCESS_DETACH: u32 = 0;
@@ -93,11 +94,16 @@ mod ffi_windows {
                 MODULE_HANDLE.store(hinst as usize, Ordering::SeqCst);
             }
             DLL_PROCESS_DETACH => {
-                // Worker threads belong to the process, which is exiting;
-                // joining here would deadlock under the loader lock (see
-                // above). Only write out logs buffered by Log.Flush=false
+                // Null: FreeLibrary. Arma does that when the server stops
+                // normally, all threads still run (measured on 2.22, see
+                // README). Otherwise the process already ends and the
+                // worker threads are gone: only write out buffered logs
                 // (never blocks).
-                crate::logger::flush_buffered();
+                if reserved.is_null() {
+                    super::finish();
+                } else {
+                    crate::logger::flush_buffered();
+                }
             }
             _ => {}
         }
@@ -105,16 +111,25 @@ mod ffi_windows {
     }
 }
 
-/// Linux counterpart of the `DLL_PROCESS_DETACH` flush: runs at process
-/// exit and on `dlclose`.
+/// The library is being unloaded: finish the open queries. Without a call
+/// before there is nothing to finish, and nothing is started for it.
+fn finish() {
+    if let Some(ext) = EXT.get() {
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| ext.unload()));
+    }
+}
+
+/// Linux counterpart of `DLL_PROCESS_DETACH`: runs at process exit and on
+/// `dlclose`, in both cases with all threads alive.
 #[cfg(target_os = "linux")]
 #[used]
 #[link_section = ".fini_array"]
-static FLUSH_ON_UNLOAD: extern "C" fn() = {
-    extern "C" fn flush() {
+static FINISH_ON_UNLOAD: extern "C" fn() = {
+    extern "C" fn unload() {
+        finish();
         crate::logger::flush_buffered();
     }
-    flush
+    unload
 };
 
 fn module_path() -> PathBuf {
@@ -137,12 +152,19 @@ fn module_path() -> PathBuf {
 fn windows_module_path() -> Option<PathBuf> {
     use std::ffi::c_void;
     use windows_sys::Win32::Foundation::HMODULE;
-    use windows_sys::Win32::System::LibraryLoader::{GetModuleFileNameW, GetModuleHandleExW};
+    use windows_sys::Win32::System::LibraryLoader::{
+        GetModuleFileNameW, GetModuleHandleExW, GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS,
+        GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+    };
 
-    // GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS = 0x4
+    // Without UNCHANGED_REFCOUNT this call keeps the library loaded: the
+    // game's FreeLibrary would do nothing, and the detach would only come at
+    // the end of the process, when the worker threads are already gone.
+    let flags =
+        GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT;
     let mut hmod: HMODULE = std::ptr::null_mut();
     let addr = RVExtension as *const c_void as *const u16;
-    let ok = unsafe { GetModuleHandleExW(0x0000_0004, addr, &mut hmod) };
+    let ok = unsafe { GetModuleHandleExW(flags, addr, &mut hmod) };
     if ok == 0 || hmod.is_null() {
         if MODULE_HANDLE.load(Ordering::SeqCst) != 0 {
             hmod = MODULE_HANDLE.load(Ordering::SeqCst) as HMODULE;

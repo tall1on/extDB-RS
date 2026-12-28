@@ -39,9 +39,9 @@ path over plaintext TCP — no TLS, no server flags).
    `addons/extdb3.pbo` unchanged.
 4. Start the server.
 
-### ⚠️ `9:VERSION` returns `"0.5.3"` — fix your SQF version gate
+### ⚠️ `9:VERSION` returns `"0.5.4"` — fix your SQF version gate
 
-extDB-RS reports version `0.5.3`. The bundled PBO only
+extDB-RS reports version `0.5.4`. The bundled PBO only
 checks that the reply is non-empty, so the addon loads fine — **but**
 the community init examples (`init_sql_example.sqf` /
 `init_sql_custom_example.sqf`) and frameworks in the Altis Life family
@@ -113,6 +113,9 @@ No new keys are required; the shipped template works as-is.
   is allowed on; other platforms just log "unpinned" and carry on. The
   synchronous path running on the Arma calling thread is never pinned —
   that thread belongs to the host process.
+- `Main.Shutdown Timeout` — seconds that open queries may keep the server
+  from stopping. Default 30, at most 600, `0` does not wait for queued
+  queries. See "Stopping the server".
 - `Main.Allow Reset` — enables `9:RESET`.
 - `Main.Randomize Config File` — renames the ini to
   `extdb3-conf-<8 random chars>.ini` after the first load. Later starts
@@ -143,6 +146,20 @@ rotating at 100 MiB into `.1.log` to `.3.log`. File names, line endings
 extDB3. Failed calls are logged with the server's error message and the
 input that caused them; that input can contain player data.
 
+### Stopping the server
+
+When the server stops normally, queries that are still queued are finished
+first, and the log says how many there were. Before 0.5.4 they were lost: of
+20000 writes queued right before `#shutdown`, 1379 reached the database, now
+all of them do (Arma 3 server 2.22 on Windows, 2026-12-28).
+
+- Works for `#shutdown`, closing the window and `taskkill` without `/F`.
+- **Not for a killed or crashed server** (`taskkill /F`, "End task" in the
+  Task Manager, power cut): nothing tells the extension about it. Restart
+  scripts should stop the server normally and give it time to end.
+- Linux: the same code runs when the process exits or unloads the library.
+  Whether the Linux server ends that way on a signal is not tested.
+
 ## Behaviour fixes vs extDB3 1.032 (changelog)
 
 Everything not listed here stays byte-compatible (error strings, SQF
@@ -161,7 +178,7 @@ bool-conversion directionality, positional OUTPUT options…).
 3. `LOCAL_TIME`/`UTC_TIME` offset arrays apply only the selected
    component (original switch fell through cumulatively).
 4. `UPTIME2` works unlocked too.
-5. `9:VERSION` → `"0.5.3"` (see warning above).
+5. `9:VERSION` → `"0.5.4"` (see warning above).
 6. A lost database connection is replaced for all pooled connections at
    once, and the statement that noticed it is repeated once.
 7. SQL_CUSTOM text mode: `null` input emits SQL `NULL` (was a bare
@@ -339,7 +356,7 @@ Integration tests need a server (see `docker-compose.yml` profiles
 
 ```bash
 docker compose --profile mysql84 up -d --wait
-EXTDB_TEST_DB=1 EXTDB_TEST_PORT=13306 cargo test --test integration -- --ignored
+EXTDB_TEST_DB=1 EXTDB_TEST_PORT=13306 cargo test --test integration --test unload -- --ignored
 docker compose --profile mysql84 down -v
 ```
 

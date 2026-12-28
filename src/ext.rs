@@ -309,6 +309,18 @@ impl JobQueue {
         self.cond.notify_all();
     }
 
+    /// Jobs that wait or run, for a queue with `workers` threads.
+    fn open(&self, workers: usize) -> usize {
+        let st = crate::lock(&self.state);
+        st.queue.len() + workers.saturating_sub(st.sleeping)
+    }
+
+    /// Throw away what still waits; returns how many.
+    fn clear(&self) -> usize {
+        let dropped = std::mem::take(&mut crate::lock(&self.state).queue);
+        dropped.len()
+    }
+
     /// Next queued job. `None` when the queue is closed and fully drained
     /// (worker exit signal); queued jobs always run before the exit.
     fn pop(&self) -> Option<Job> {
@@ -325,6 +337,81 @@ impl JobQueue {
             st.sleeping -= 1;
         }
     }
+}
+
+/// How the background threads end.
+///
+/// `end` is the normal way (RESET, test application): the threads return and
+/// are joined. While the library is unloaded they must not return: a thread
+/// needs the loader lock to exit, which the unloading thread holds, and its
+/// code is gone right after. They stay in a system call instead, until the
+/// process is gone.
+#[derive(Default)]
+struct Ending {
+    ended: Mutex<bool>,
+    cond: Condvar,
+    unloading: AtomicBool,
+    parked: AtomicUsize,
+}
+
+impl Ending {
+    fn end(&self) {
+        *crate::lock(&self.ended) = true;
+        self.cond.notify_all();
+    }
+
+    /// Wait for `time` or until the end, whichever is first. True at the end.
+    fn wait(&self, time: Duration) -> bool {
+        let guard = crate::lock(&self.ended);
+        let (guard, _) = self
+            .cond
+            .wait_timeout_while(guard, time, |ended| !*ended)
+            .unwrap_or_else(|e| e.into_inner());
+        *guard
+    }
+
+    /// Last step of each background thread. Returns only when the library
+    /// stays loaded.
+    fn leave(&self) {
+        if self.unloading.load(Ordering::SeqCst) {
+            crate::logger::flush_buffered();
+            self.parked.fetch_add(1, Ordering::SeqCst);
+            sleep_forever();
+        }
+    }
+}
+
+fn sleep_forever() -> ! {
+    loop {
+        // SAFETY: plain system calls. They do not return on Windows; a
+        // signal can end `pause`.
+        #[cfg(windows)]
+        unsafe {
+            use windows_sys::Win32::System::Threading::{Sleep, INFINITE};
+            Sleep(INFINITE);
+        }
+        #[cfg(unix)]
+        unsafe {
+            libc::pause();
+        }
+    }
+}
+
+/// Stop threads for good before their code is unmapped: one that is still
+/// busy after the time limit would crash the server on its way out.
+fn freeze(threads: &[std::thread::JoinHandle<()>]) {
+    #[cfg(windows)]
+    for thread in threads {
+        use std::os::windows::io::AsRawHandle;
+        // SAFETY: the handle belongs to the JoinHandle and is still open.
+        unsafe {
+            windows_sys::Win32::System::Threading::SuspendThread(thread.as_raw_handle() as _);
+        }
+    }
+    // Linux keeps the code mapped until the process ends (thread-local
+    // destructors pin the library).
+    #[cfg(not(windows))]
+    let _ = threads;
 }
 
 struct Workers {
@@ -347,7 +434,9 @@ pub struct Ext {
     /// (disabled in config, or affinity unavailable on this platform).
     cpus: Vec<usize>,
     reaper: Mutex<Option<std::thread::JoinHandle<()>>>,
-    shutdown: Arc<AtomicBool>,
+    ending: Arc<Ending>,
+    /// How long the server may be kept from stopping by open queries.
+    shutdown_timeout: Duration,
     lock: Mutex<LockState>,
     uptime_start: Instant,
 }
@@ -494,6 +583,7 @@ impl Ext {
                 pin_threads,
                 slow_query_log,
             },
+            shutdown_timeout: resolve_shutdown_timeout(&ini, &logger),
             config: ini,
             shared,
             workers: Mutex::new(Workers {
@@ -502,7 +592,7 @@ impl Ext {
             }),
             cpus,
             reaper: Mutex::new(None),
-            shutdown: Arc::new(AtomicBool::new(false)),
+            ending: Arc::new(Ending::default()),
             lock: Mutex::new(LockState::default()),
             uptime_start: Instant::now(),
         };
@@ -523,12 +613,70 @@ impl Ext {
     /// (RESET path) or the test application; never call under the Windows
     /// loader lock.
     pub fn stop(&self) {
-        self.shutdown.store(true, Ordering::SeqCst);
+        self.ending.end();
         self.stop_workers();
         if let Some(h) = crate::lock(&self.reaper).take() {
             let _ = h.join();
         }
         crate::logger::flush_buffered();
+    }
+
+    /// The game unloads the library because the server stops: run what is
+    /// still queued, wait for it (`Main.Shutdown Timeout`) and leave no
+    /// thread behind that could still run code of this library. Called on
+    /// the unloading thread, which holds the loader lock on Windows: nothing
+    /// is joined here. Never call it when the process already ends: its
+    /// threads are gone then, possibly with a lock in their hands.
+    pub(crate) fn unload(&self) {
+        let logger = &self.shared.logger;
+        self.ending.unloading.store(true, Ordering::SeqCst);
+        let (queue, mut threads) = {
+            let mut w = crate::lock(&self.workers);
+            (w.queue.take(), std::mem::take(&mut w.handles))
+        };
+        let open = queue.as_ref().map_or(0, |q| q.open(threads.len()));
+        let limit = self.shutdown_timeout;
+        if open > 0 {
+            logger.info(&format!(
+                "extDB3: Server stops, {open} queries are still open, waiting up to {} s for them",
+                limit.as_secs()
+            ));
+        }
+        let start = Instant::now();
+        if let Some(q) = &queue {
+            q.close();
+        }
+        self.ending.end();
+        threads.extend(crate::lock(&self.reaper).take());
+        let wait = |limit: Duration| {
+            let start = Instant::now();
+            loop {
+                let busy = threads.len() - self.ending.parked.load(Ordering::SeqCst);
+                if busy == 0 || start.elapsed() >= limit {
+                    return busy;
+                }
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        };
+        wait(limit);
+        // Time is up: nothing new begins, what runs gets a last moment.
+        let dropped = queue.map_or(0, |q| q.clear());
+        let busy = wait(Duration::from_secs(2));
+        // Written before `freeze`: a frozen thread could hold a lock that is
+        // needed for it.
+        if dropped + busy > 0 {
+            logger.info(&format!(
+                "extDB3: WARNING: {dropped} queries were not run and {busy} were still running after {} s, their data may be lost",
+                start.elapsed().as_secs()
+            ));
+        } else if open > 0 {
+            logger.info(&format!(
+                "extDB3: Open queries finished in {} ms",
+                start.elapsed().as_millis()
+            ));
+        }
+        crate::logger::flush_buffered();
+        freeze(&threads);
     }
 
     // ------------------------------------------------------------------
@@ -541,10 +689,14 @@ impl Ext {
         for i in 0..self.info.max_threads {
             let queue = queue.clone();
             let logger = self.shared.logger.clone();
+            let ending = self.ending.clone();
             let cpu = crate::affinity::cpu_for_index(i, &self.cpus);
             let handle = std::thread::Builder::new()
                 .name(format!("extdb3-worker-{i}"))
-                .spawn(move || worker_loop(queue, logger, cpu))
+                .spawn(move || {
+                    worker_loop(&queue, &logger, cpu);
+                    ending.leave();
+                })
                 .expect("worker thread spawn");
             handles.push(handle);
         }
@@ -581,7 +733,7 @@ impl Ext {
     }
 
     fn start_reaper(&self) {
-        let shutdown = self.shutdown.clone();
+        let ending = self.ending.clone();
         let shared = self.shared.clone();
         // Continue the round-robin after the last worker slot.
         let cpu = crate::affinity::cpu_for_index(self.info.max_threads, &self.cpus);
@@ -589,16 +741,12 @@ impl Ext {
             .name("extdb3-reaper".to_string())
             .spawn(move || {
                 pin_self(cpu, &shared.logger, "reaper");
-                loop {
-                    for _ in 0..60 {
-                        if shutdown.load(Ordering::SeqCst) {
-                            return;
-                        }
-                        std::thread::sleep(Duration::from_secs(1));
-                        crate::logger::flush_buffered();
-                    }
-                    if shutdown.load(Ordering::SeqCst) {
-                        return;
+                let mut seconds = 0u32;
+                while !ending.wait(Duration::from_secs(1)) {
+                    crate::logger::flush_buffered();
+                    seconds += 1;
+                    if !seconds.is_multiple_of(60) {
+                        continue;
                     }
                     let pools: Vec<Arc<DatabasePool>> =
                         crate::read(&shared.pools).values().cloned().collect();
@@ -606,6 +754,7 @@ impl Ext {
                         pool.prune_idle(Duration::from_secs(600));
                     }
                 }
+                ending.leave();
             })
             .expect("reaper thread spawn");
         *crate::lock(&self.reaper) = Some(handle);
@@ -1238,8 +1387,8 @@ fn pin_self(cpu: Option<usize>, logger: &Logger, role: &str) {
     }
 }
 
-fn worker_loop(queue: Arc<JobQueue>, logger: Arc<Logger>, cpu: Option<usize>) {
-    pin_self(cpu, &logger, "worker");
+fn worker_loop(queue: &JobQueue, logger: &Logger, cpu: Option<usize>) {
+    pin_self(cpu, logger, "worker");
     // Ends when the queue is closed and drained (shutdown / RESET).
     while let Some(job) = queue.pop() {
         let result = call_catching(&job.protocol, &job.data, true);
@@ -1327,6 +1476,24 @@ fn resolve_slow_query_log(ini: &IniFile, logger: &Logger) -> bool {
     }
 }
 
+/// `Main.Shutdown Timeout` in seconds: 30 without it, 0 = do not wait.
+fn resolve_shutdown_timeout(ini: &IniFile, logger: &Logger) -> Duration {
+    const DEFAULT: u64 = 30;
+    let seconds = match ini.get("Main", "Shutdown Timeout") {
+        None => DEFAULT,
+        Some(v) => v.trim().parse::<u64>().map_or_else(
+            |_| {
+                logger.info(&format!(
+                    "extDB3: Invalid Main.Shutdown Timeout value {v:?}, using {DEFAULT}"
+                ));
+                DEFAULT
+            },
+            |n| n.min(600),
+        ),
+    };
+    Duration::from_secs(seconds)
+}
+
 fn resolve_threads(ini: &IniFile, logger: &Logger) -> usize {
     // Logical CPUs available to this process (affinity mask / cgroup
     // quota), NOT physical cores: SMT siblings count separately, so a
@@ -1406,6 +1573,86 @@ mod tests {
         );
         let ini = IniFile::parse(&ini_text).unwrap();
         Ext::from_parts(ini, base, None)
+    }
+
+    /// Takes its time and counts.
+    struct SlowProtocol(AtomicUsize, Duration);
+    impl Protocol for SlowProtocol {
+        fn call(&self, _input: &[u8], _async_: bool) -> Vec<u8> {
+            std::thread::sleep(self.1);
+            self.0.fetch_add(1, Ordering::SeqCst);
+            b"[1]".to_vec()
+        }
+    }
+
+    fn ext_with_slow(tag: &str, extra_main: &str, each: Duration) -> (Ext, Arc<SlowProtocol>) {
+        let ext = make_ext(tag, extra_main);
+        let slow = Arc::new(SlowProtocol(AtomicUsize::new(0), each));
+        crate::write(&ext.shared.protocols).insert("slow".into(), slow.clone());
+        (ext, slow)
+    }
+
+    fn log_of(ext: &Ext) -> String {
+        std::fs::read_to_string(ext.logger().path()).unwrap()
+    }
+
+    #[test]
+    fn unload_runs_what_is_queued() {
+        let (ext, slow) = ext_with_slow("unload", "Threads = 4", Duration::from_millis(1));
+        for _ in 0..400 {
+            ext.call(b"1:slow:x", 100);
+        }
+        ext.unload();
+        assert_eq!(slow.0.load(Ordering::SeqCst), 400);
+        // Workers and reaper are out of the way, none returned.
+        assert_eq!(ext.ending.parked.load(Ordering::SeqCst), 5);
+        let log = log_of(&ext);
+        assert!(log.contains("queries are still open"), "{log}");
+        assert!(log.contains("Open queries finished in"), "{log}");
+        // A late call does no harm.
+        ext.call(b"1:slow:x", 100);
+        assert_eq!(slow.0.load(Ordering::SeqCst), 400);
+    }
+
+    #[test]
+    fn unload_is_quick_and_quiet_without_work() {
+        let (ext, _) = ext_with_slow("unload-idle", "Threads = 4", Duration::ZERO);
+        std::thread::sleep(Duration::from_millis(50));
+        let start = Instant::now();
+        ext.unload();
+        assert!(start.elapsed() < Duration::from_millis(500));
+        let log = log_of(&ext);
+        assert!(!log.contains("queries"), "{log}");
+    }
+
+    #[test]
+    fn unload_ends_at_the_time_limit() {
+        let main = "Threads = 2\nShutdown Timeout = 1";
+        let (ext, slow) = ext_with_slow("unload-limit", main, Duration::from_millis(400));
+        for _ in 0..50 {
+            ext.call(b"1:slow:x", 100);
+        }
+        let start = Instant::now();
+        ext.unload();
+        assert!(start.elapsed() < Duration::from_millis(2500));
+        let ran = slow.0.load(Ordering::SeqCst);
+        assert!((4..=8).contains(&ran), "{ran}");
+        let log = log_of(&ext);
+        let lost = format!(
+            "WARNING: {} queries were not run and 0 were still",
+            50 - ran
+        );
+        assert!(log.contains(&lost), "{log}");
+    }
+
+    #[test]
+    fn shutdown_timeout_values() {
+        let seconds = |main: &str| make_ext("limit", main).shutdown_timeout.as_secs();
+        assert_eq!(seconds(""), 30);
+        assert_eq!(seconds("Shutdown Timeout = 0"), 0);
+        assert_eq!(seconds("Shutdown Timeout = 90"), 90);
+        assert_eq!(seconds("Shutdown Timeout = 99999"), 600);
+        assert_eq!(seconds("Shutdown Timeout = soon"), 30);
     }
 
     struct EchoProtocol;
