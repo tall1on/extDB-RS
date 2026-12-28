@@ -628,7 +628,12 @@ impl Ext {
     /// is joined here. Never call it when the process already ends: its
     /// threads are gone then, possibly with a lock in their hands.
     pub(crate) fn unload(&self) {
-        let logger = &self.shared.logger;
+        // A line that cannot be written must not cost the queued data.
+        let say = |text: String| {
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                self.shared.logger.info(&text)
+            }));
+        };
         self.ending.unloading.store(true, Ordering::SeqCst);
         let (queue, mut threads) = {
             let mut w = crate::lock(&self.workers);
@@ -637,7 +642,7 @@ impl Ext {
         let open = queue.as_ref().map_or(0, |q| q.open(threads.len()));
         let limit = self.shutdown_timeout;
         if open > 0 {
-            logger.info(&format!(
+            say(format!(
                 "extDB3: Server stops, {open} queries are still open, waiting up to {} s for them",
                 limit.as_secs()
             ));
@@ -665,12 +670,12 @@ impl Ext {
         // Written before `freeze`: a frozen thread could hold a lock that is
         // needed for it.
         if dropped + busy > 0 {
-            logger.info(&format!(
+            say(format!(
                 "extDB3: WARNING: {dropped} queries were not run and {busy} were still running after {} s, their data may be lost",
                 start.elapsed().as_secs()
             ));
         } else if open > 0 {
-            logger.info(&format!(
+            say(format!(
                 "extDB3: Open queries finished in {} ms",
                 start.elapsed().as_millis()
             ));

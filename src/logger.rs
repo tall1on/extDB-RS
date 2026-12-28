@@ -290,13 +290,42 @@ fn push_padded(buf: &mut [u8; 64], len: &mut usize, v: u64, width: usize) {
     push_bytes(buf, len, &tmp[i..]);
 }
 
+/// Local time for a log line.
+///
+/// `chrono::Local` keeps the time zone in thread-local storage on Unix and
+/// panics when that is gone. At the end of a Linux process it is gone before
+/// the library is told to stop, and that is still logged. The C library
+/// knows the offset without it.
+#[cfg(unix)]
+fn local_now() -> chrono::DateTime<chrono::FixedOffset> {
+    let now = chrono::Utc::now();
+    let seconds = now.timestamp() as libc::time_t;
+    // SAFETY: both pointers are valid for the call, all fields of `tm` may
+    // be zero.
+    let offset = unsafe {
+        let mut tm: libc::tm = std::mem::zeroed();
+        if libc::localtime_r(&seconds, &mut tm).is_null() {
+            0
+        } else {
+            tm.tm_gmtoff as i32
+        }
+    };
+    let utc = chrono::Offset::fix(&chrono::Utc);
+    now.with_timezone(&chrono::FixedOffset::east_opt(offset).unwrap_or(utc))
+}
+
+#[cfg(not(unix))]
+fn local_now() -> chrono::DateTime<chrono::Local> {
+    chrono::Local::now()
+}
+
 /// Build the original's line prefix into `buf` (max 55 bytes for any `u64`
 /// thread id), returning its length: `[HH:MM:SS:ffffff ±zz:zz] [Thread N] `
 /// on Windows, the same without the microseconds elsewhere. `N` is the OS
 /// thread id.
 fn timestamp_prefix(buf: &mut [u8; 64]) -> usize {
     use chrono::Timelike;
-    let now = chrono::Local::now();
+    let now = local_now();
     let offset_secs = now.offset().local_minus_utc();
     let mut len = 0usize;
     push_byte(buf, &mut len, b'[');
@@ -325,6 +354,42 @@ fn timestamp_prefix(buf: &mut [u8; 64]) -> usize {
 mod tests {
     use super::*;
     use std::fs;
+
+    #[test]
+    fn local_time_is_the_one_of_chrono() {
+        let (ours, theirs) = (local_now(), chrono::Local::now());
+        assert_eq!(
+            ours.offset().local_minus_utc(),
+            theirs.offset().local_minus_utc()
+        );
+        assert!((theirs.timestamp() - ours.timestamp()).abs() <= 1);
+    }
+
+    /// The end of a Linux process logs when the storage of the main thread
+    /// is gone. Storage goes in reverse order, so `Late` outlives the cache
+    /// of chrono here.
+    #[test]
+    fn logs_after_thread_storage_is_gone() {
+        struct Late(std::cell::RefCell<Option<std::sync::mpsc::Sender<usize>>>);
+        impl Drop for Late {
+            fn drop(&mut self) {
+                let mut buf = [0u8; 64];
+                let len = timestamp_prefix(&mut buf);
+                if let Some(done) = self.0.borrow_mut().take() {
+                    let _ = done.send(len);
+                }
+            }
+        }
+        thread_local!(static LATE: Late = const { Late(std::cell::RefCell::new(None)) });
+        let (send, receive) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            LATE.with(|late| *late.0.borrow_mut() = Some(send));
+            let _ = chrono::Local::now();
+        })
+        .join()
+        .unwrap();
+        assert!(receive.recv().unwrap() > 20);
+    }
 
     fn temp_base(tag: &str) -> PathBuf {
         let dir =
